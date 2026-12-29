@@ -11,6 +11,7 @@ import urllib.request
 
 from rsi.common import ROOT, write_json
 from rsi.harness import run_task
+from rsi.local_qwen import LocalQwen, MODEL, MAX_OUTPUT
 from rsi.sandbox import validate_resources
 from benchmarks.naturebench_active.release import freeze
 import numpy as np
@@ -108,7 +109,9 @@ def parse_args(argv=None):
     p.add_argument('--bundle', type=Path, required=True)
     p.add_argument('--seconds', type=int, help='Shared research budget (default: 900 seconds per requested round)')
     p.add_argument('--check', action='store_true')
-    p.add_argument('--gpu', type=int)
+    p.add_argument('--gpu', type=int, help='Optional GPU for scientific evaluation')
+    p.add_argument('--llm-gpu', type=int, help='Local model GPU index (default: choose an idle GPU)')
+    p.add_argument('--model', choices=[MODEL, 'deepseek-flash'], default=MODEL)
     p.add_argument('--rounds', type=int, default=MAX_ROUNDS, help='Task stages including T00 (default: 40)')
     p.add_argument('--mode', choices=['fixed','coevolve'], default='fixed')
     p.add_argument('--memory-mode', choices=['off', 'run', 'both'], default='both')
@@ -118,6 +121,8 @@ def parse_args(argv=None):
     a = p.parse_args(argv)
     if not 1 <= a.rounds <= MAX_ROUNDS or (a.gpu is not None and a.gpu < 0):
         p.error('Use 1 to 40 rounds and a nonnegative device index.')
+    if a.llm_gpu is not None and (a.model != MODEL or a.llm_gpu < 0 or a.llm_gpu == a.gpu):
+        p.error('Use a separate nonnegative --llm-gpu index for local Qwen.')
     if a.seconds is None:
         a.seconds = 900 * a.rounds
     if a.seconds < 1:
@@ -138,9 +143,9 @@ def main():
     work = checks / 'offline'
     work.mkdir(parents=True)
     data = a.bundle.resolve()
-    cfg = dict(naturebench_active=True, model='deepseek-flash', reuse_artifacts=True,
+    cfg = dict(naturebench_active=True, model=a.model, reuse_artifacts=True,
                budget=dict(api_calls=None, api_tokens=None), api_request_timeout_seconds=600,
-               api_max_retries=3, task_calls=None, meta_calls=None, max_output_tokens='model_max',
+               api_max_retries=3, task_calls=None, meta_calls=None, max_output_tokens=MAX_OUTPUT if a.model == MODEL else 'model_max',
                tasks=['MAT_05'], rounds=a.rounds, mode=a.mode, gpu=a.gpu,
                memory_mode=a.memory_mode, memory_root=str(a.memory_root.resolve()),
                memory_snapshot=a.memory_snapshot, publish_memory=not a.no_publish,
@@ -161,9 +166,29 @@ def main():
                           python=sys.executable, gpu=a.gpu, resources=cfg['sandbox_resources'])
         print('Passed | no API calls')
         return
+    folder = ROOT/'runs'/run_id
+    print(f'Task rounds: {a.rounds} | shared budget: {a.seconds}s | memory: {a.memory_mode}')
+    print('Run:', folder, flush=True)
+    if a.model == MODEL:
+        with LocalQwen(folder/'calls', a.llm_gpu, a.gpu) as worker:
+            cfg['local_inference'] = dict(worker.info, gpu_index=worker.index, gpu_uuid=worker.uuid)
+            result = run_task(cfg, 'MAT_05', folder, client_factory=worker.bind)
+    else:
+        result = run_deepseek(cfg, folder)
+    for row in result.get('task_rounds', []):
+        print(row['run_id'], 'PASS' if row['passed'] else 'INCOMPLETE',
+              ', '.join(row['valid_artifacts']) or str(row.get('error'))[:200])
+    decision = result.get('meta_selection', {}).get('decision') or {}
+    print('Status:', result['status'], 'Validated rounds:',
+          f"{result.get('completed_task_runs', 0)}/{a.rounds}", 'Selection:', decision.get('artifact'))
+    if (result['status'] != 'completed' or not result.get('all_rounds_valid')
+            or not result.get('selection_valid') or result.get('completed_task_runs') != a.rounds):
+        raise SystemExit(result.get('error') or 'Incomplete run. See summary.json and session records.')
+
+
+def run_deepseek(cfg, folder):
     if not sys.stdin.isatty():
         raise SystemExit('Please run from an interactive terminal.')
-    print(f'Task rounds: {a.rounds} | shared budget: {a.seconds}s | memory: {a.memory_mode}')
     key = getpass.getpass('DeepSeek key: ').strip()
     if not key or any(c.isspace() for c in key):
         raise SystemExit('Missing DeepSeek credential')
@@ -173,18 +198,7 @@ def main():
         os.fchmod(fd, 0o600)
         os.write(fd, json.dumps(dict(api_key=key, base_url='https://api.deepseek.com')).encode())
         cfg['credentials'] = f'/proc/self/fd/{fd}'
-        folder = ROOT/'runs'/run_id
-        print('Run:', folder, flush=True)
-        result = run_task(cfg, 'MAT_05', folder)
-        for row in result.get('task_rounds', []):
-            print(row['run_id'], 'PASS' if row['passed'] else 'INCOMPLETE',
-                  ', '.join(row['valid_artifacts']) or str(row.get('error'))[:200])
-        decision = result.get('meta_selection', {}).get('decision') or {}
-        print('Status:', result['status'], 'Validated rounds:',
-              f"{result.get('completed_task_runs', 0)}/{a.rounds}", 'Selection:', decision.get('artifact'))
-        if (result['status'] != 'completed' or not result.get('all_rounds_valid')
-                or not result.get('selection_valid') or result.get('completed_task_runs') != a.rounds):
-            raise SystemExit(result.get('error') or 'Incomplete run. See summary.json and session records.')
+        return run_task(cfg, 'MAT_05', folder)
     finally:
         os.close(fd)
         try:

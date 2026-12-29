@@ -12,7 +12,7 @@ _API_CONTRACTS = {
         output_parameter='max_tokens', request_options=dict(thinking=dict(type='enabled')),
         source=DEEPSEEK_API_SOURCE, built_in_web_search='no search tools or options requested'),
 }
-SUPPORTED_MODELS = ('deepseek-flash',)
+SUPPORTED_MODELS = ('deepseek-flash', 'Qwen/Qwen3-8B')
 _DOCUMENTED_LIMITS = {}
 
 def validate_model(model):
@@ -22,6 +22,8 @@ def validate_model(model):
 
 def generation_settings(model):
     validate_model(model)
+    if model == 'Qwen/Qwen3-8B':
+        raise ValueError('Use the local Qwen client for this model')
     settings = dict(**deepcopy(_API_CONTRACTS[model]),
                 sampling_parameters={} if _API_CONTRACTS[model].get('provider_controls_sampling') else dict(temperature=0),
                 stream=True, stream_options=dict(include_usage=True),

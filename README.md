@@ -16,7 +16,7 @@ sudo apt install python3.12-venv curl libseccomp2
 # 复现示例，无需密钥
 sudo bash start.sh check
 
-# 启动 40 轮实验，按提示输入自己的 DeepSeek API Key
+# 启动 40 轮实验，Task 和 Meta 默认共用本地 Qwen3-8B BF16
 sudo bash start.sh run
 
 # 用 3 轮检查 T01 到 T02 的记忆交接，读取共享库但不发布
@@ -25,9 +25,11 @@ sudo bash start.sh run --rounds 3 --no-publish
 
 首次启动会建立 Python 环境，并从 [ModelScope](https://modelscope.cn/datasets/purshow/RSI4S-Bench/files) 下载 MAT_05 分卷、索引和官方解包工具。环境和数据缓存在 `/opt/mat05-starter/`。已有数据时，使用 `sudo env MAT05_BUNDLE=/path/to/rsi4s_task48 bash start.sh check`，目录中应有 `packages/` 和 `sources/`。
 
-`run` 先用示例 T00 检查环境，再启动独立实验，调用 `deepseek-flash`，会产生 API 费用。密钥不回显、不写入配置文件。默认研究预算按每轮 900 秒计算，**40 轮共用 36,000 秒（10 小时）**。用 `--seconds` 指定整场研究的总预算，`--rounds` 可设为 1–40。预算耗尽或运行失败时可能提前结束，实际轮数以 `summary.json` 为准。安装、启动检查和最终只读选模另计。最终选模没有独立硬时限。
+`run` 先用示例 T00 检查环境，再启动独立实验，使用本地 Qwen3-8B BF16。显式指定 `--model deepseek-flash` 时才会提示输入 API Key 并产生 API 费用。默认研究预算按每轮 900 秒计算，**40 轮共用 36,000 秒（10 小时）**。用 `--seconds` 指定整场研究的总预算，`--rounds` 可设为 1–40。预算耗尽或运行失败时可能提前结束，实际轮数以 `summary.json` 为准。安装、启动检查和最终只读选模另计。最终选模没有独立硬时限。
 
-默认无需显卡。使用 NVIDIA 卡时，先为 Python 3.12 环境安装[依赖](runtime/requirements.txt)与 CUDA 版 PyTorch，确保 `nvidia-smi` 可用，再运行 `sudo env MAT05_PYTHON=/opt/your-env/bin/python bash start.sh run --gpu 0`。示例的树模型仍使用 CPU。
+本地推理使用 `/data1/users/sxp/sxp/modal/Qwen3-8B` 和 `/data1/users/sxp/.conda/envs/modal/bin/python`。Task 和 Meta 共用一个进程，每次独立传入消息。默认自动选择空闲 GPU，也可用 `--llm-gpu 1` 指定。模型加载需要至少 21 GiB 可用显存，关闭思考模式，按贪心解码，每次最多输出 4096 个 token，输入和输出共用 32768 个 token 的上下文。
+
+科学模型评测默认使用 CPU。如果需要单独使用 NVIDIA 卡进行评测，先为 Python 3.12 环境安装[依赖](runtime/requirements.txt)与 CUDA 版 PyTorch，确保 `nvidia-smi` 可用，再运行 `sudo env MAT05_PYTHON=/opt/your-env/bin/python bash start.sh run --gpu 0`。示例的树模型仍使用 CPU。
 
 ## 双记忆库
 

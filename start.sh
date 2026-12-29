@@ -3,7 +3,7 @@ set -euo pipefail
 case "${1:-}" in
     check) args=(--check) ;;
     run) args=() ;;
-    *) echo 'Usage: sudo bash start.sh {check|run} [--rounds 40] [--seconds N] [--gpu 0] [--mode fixed|coevolve] [--memory-mode off|run|both] [--no-publish] [--memory-snapshot N] [--memory-root DIR]'; exit 2 ;;
+    *) echo 'Usage: sudo bash start.sh {check|run} [--rounds 40] [--seconds N] [--gpu 0] [--llm-gpu 1] [--model Qwen/Qwen3-8B|deepseek-flash] [--mode fixed|coevolve] [--memory-mode off|run|both] [--no-publish] [--memory-snapshot N] [--memory-root DIR]'; exit 2 ;;
 esac
 shift
 if (( EUID != 0 )); then echo 'Use sudo for Linux UID isolation.' >&2; exit 1; fi
