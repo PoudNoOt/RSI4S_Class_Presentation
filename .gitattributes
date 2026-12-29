@@ -3,7 +3,10 @@
 .gitignore text eol=lf
 *.py text eol=lf
 *.md text eol=lf
-*.yml text eol=lf
 *.txt text eol=lf
-# The original snapshot includes byte-level hashes of saved policies.
-/results/** -text whitespace=cr-at-eol
+*.sh text eol=lf
+*.patch text eol=lf
+# Keep the Starter Kit's mixed line endings and source hashes intact.
+/agent/** -text whitespace=cr-at-eol
+/runtime/** -text whitespace=cr-at-eol
+/licenses/** -text whitespace=cr-at-eol

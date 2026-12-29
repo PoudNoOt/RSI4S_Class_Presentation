@@ -1,0 +1,366 @@
+"""Run published Agents and editable Task copies with a cumulative task budget."""
+from __future__ import annotations
+
+import os
+import math
+import platform
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from rsi.api import APIClient, Budget, BudgetExceeded
+from rsi.common import ROOT, Journal, digest, git_commit, write_json, record_path
+from rsi.closing import Finalizer
+from benchmarks.runtime import create_evaluation
+from rsi.freeze import code_hashes
+from benchmarks.naturebench_active.release import release
+from rsi.providers import API_REQUEST_TIMEOUT_SECONDS
+from rsi.reporting import token_report
+from rsi.schedule import (research_budget, session_context, evolution_round_limit, meta_selection_seconds,
+                          retire_stage_limits, final_inference_seconds)
+from rsi.runtime import Session
+from rsi.store import Store
+AGENTS = ROOT / 'agent'
+
+
+def infrastructure():
+    return code_hashes()
+
+
+def task_context(data_dir):
+    problem = Path(data_dir) / 'problem'
+    return {name: (problem / name).read_text()[:40000]
+            for name in ('README.md', 'data_description.md') if (problem / name).exists()}
+
+
+def summarize_rounds(runs, requested, eligible, review):
+    """Session closure alone says nothing about score validity."""
+    rounds = []
+    by_id = {run['run_id']: run for run in runs}
+    for index in range(requested):
+        name = f'T{index:02d}'
+        run = by_id.get(name, {})
+        scores = [e['artifact'] for e in run.get('evaluations', [])
+                  if e.get('valid_primary_score') and e.get('artifact') in eligible]
+        state = run.get('status', 'not_started')
+        reason = run.get('error')
+        if not scores:
+            reason = reason or next((e['error'] for e in reversed(run.get('evaluations', []))
+                                     if e.get('error')), 'No eligible validation score')
+        rounds.append(dict(run_id=name, session_status=state, valid_artifacts=scores,
+                           passed=state == 'finished' and bool(scores), error=reason))
+    decision = review.get('decision') or {}
+    selected = decision.get('artifact')
+    selection_ok = (review.get('status') == 'finished' and
+                    any(selected in row['valid_artifacts'] for row in rounds))
+    missing = [row['run_id'] for row in rounds if not row['passed']]
+    return dict(task_rounds=rounds, completed_task_runs=sum(row['passed'] for row in rounds),
+                attempted_task_runs=len(runs), valid_score_observed=any(row['valid_artifacts'] for row in rounds),
+                all_rounds_valid=not missing, incomplete_rounds=missing, selection_valid=selection_ok)
+
+
+def run_task(config, task_id, directory, client_factory=None, verify=True):
+    config = {**config, 'task': task_id, 'rounds': evolution_round_limit(config)}
+    retire_stage_limits(config)
+    # Legacy configs cannot re-enable the removed post-hoc model reviewer.
+    config.pop('judge', None)
+    config.setdefault('api_max_retries', 3)
+    config.setdefault('api_request_timeout_seconds', API_REQUEST_TIMEOUT_SECONDS)
+    config.setdefault('meta_recovery_limit', 3)
+    if type(config['meta_recovery_limit']) is not int or config['meta_recovery_limit'] < 1:
+        raise ValueError('meta_recovery_limit must be a positive integer')
+    if config.get('finalize_seconds', 0) != 0:
+        raise ValueError('finalize_seconds was removed; final inference follows research closure')
+    config.pop('finalize_seconds', None)
+    config.pop('max_tool_calls', None)
+    if task_id != 'MAT_05':
+        raise ValueError('Expected MAT_05')
+    gpu = config.get('gpu')
+    cpu_only = gpu is None
+    validation_only = True
+    queue_limit = None
+    config['meta_selection_seconds'] = meta_selection_seconds(config)
+    if config.get('naturebench_active'):
+        config['final_inference_seconds'] = final_inference_seconds(config)
+    # Offline fixture clients may use temporary scratch directories.
+    directory = (record_path(directory, area='runs') if verify or client_factory is None
+                 else Path(directory).resolve())
+    directory.mkdir(parents=True, exist_ok=False)
+    journal = Journal(directory / 'events.jsonl')
+    journal.add('workflow_start', task=task_id, mode=config['mode'])
+    if config['mode'] not in ('fixed', 'coevolve'):
+        raise ValueError('Explicit fixed/coevolve mode required')
+    from rsi.providers import validate_model
+    validate_model(config['model'])
+    if os.path.realpath(sys.executable) != os.path.realpath(config['python']):
+        raise ValueError('Launch using configured science Python')
+    frozen = release(config, task_id) if verify else {'identity': 'offline-fixture', 'code': infrastructure()}
+    write_json(directory / 'release.json', frozen)
+    write_json(directory / 'config.json', {k: v for k, v in config.items() if k != 'credentials'})
+    if config.get('naturebench_active'):
+        from benchmarks.naturebench_active.timing import phase_plan
+        write_json(directory/'workflow_plan.json',dict(
+            research_wall_seconds=config['budget']['wall_seconds'],gpu_queue_limit_seconds=queue_limit,
+            environment_preflight_limit_seconds=180,final_selection_limit_seconds=meta_selection_seconds(config),
+            frozen_inference_limit_seconds=None if validation_only else final_inference_seconds(config),
+            cpu_only=cpu_only,validation_only=validation_only,
+            scientific_review='disabled',
+            evaluation_phases=phase_plan(config.get('evaluation_phases')),
+            native_scoring='disabled' if validation_only else 'Separate terminal job outside research; no outer wall-clock limit by default',
+            native_scoring_limit_seconds=config.get('terminal_scoring_seconds'),
+            estimated_complete_at=None,note='Limits are not completion estimates. The configured research budget excludes these terminal phases.'))
+    budget = Budget(config['budget'], journal)
+    store = Store(directory, journal, frozen['identity'])
+    evaluation = None
+    started = time.monotonic()
+    status, error, verdict = 'completed', None, None
+    research_started = None
+    termination_requested = False
+    runs = []
+    infrastructure_failures = []
+    consecutive_meta_failures = 0
+    m0 = t0 = meta = task = session = context = None
+    prior = signal.getsignal(signal.SIGTERM)
+    def interrupted(signum, frame):
+        nonlocal termination_requested
+        termination_requested = True
+        if evaluation:
+            evaluation.wall_deadline = time.monotonic()
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise KeyboardInterrupt('Terminated; preserve budget and records, do not restart this directory')
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        journal.add('device', gpu=gpu, sandbox_resources=config['sandbox_resources'])
+        write_json(directory/'allocated_resources.json', dict(gpu=gpu, **config['sandbox_resources']))
+        if config.get('naturebench_active') and verify:
+            from benchmarks.naturebench_active.preflight import check_environment
+            readiness=check_environment(task_id,config['naturebench_source_root'],directory/'preflight',
+                python=config['python'],gpu=gpu,resources=config['sandbox_resources'])
+            journal.add('environment_preflight_passed',seconds=readiness['preflight_seconds'],research_clock_started=False)
+        data_dir = Path(config['data_root']) / task_id
+        evaluation = create_evaluation(config, task_id, data_dir, directory, gpu, journal)
+        evaluation.start()
+        research_started = time.monotonic()
+        journal.add('research_start', wall_seconds=config['budget'].get('wall_seconds'),
+                    solve_seconds=config['budget']['solve_seconds'])
+        client = client_factory(budget, journal) if client_factory else APIClient(config['credentials'], config['model'], budget,
+                     directory / 'calls', journal, config.get('max_output_tokens', 'model_max'),
+                     request_timeout=config['api_request_timeout_seconds'],
+                     max_retries=config['api_max_retries'],
+                     stop_after_action=config.get('api_stop_after_action', False))
+        session = Session(config, store, client, evaluation, gpu, journal, directory / 'sessions',
+                          research_started=research_started)
+        m0 = store.publish_seed('meta', rationale='Shared minimal generic M0')
+        t0 = store.publish_seed('task', rationale='Shared minimal generic T0; no task-specific strategy')
+        meta, task = m0, t0
+        context = {'task_id': task_id, 'task': task_context(data_dir),
+                   'problem_path': str(evaluation.evidence.problem if hasattr(evaluation,'evidence') else data_dir/'problem'),
+                   'research_budget': research_budget(config),
+                   'interfaces': 'Agent entry.step(state, context, response) returns {state,request}. A request is one capability operation; llm returns {text}. Other operations return actual tool results. The host enforces permissions and budgets. Newly created tools and flows must use these capabilities. Scientific python runs separately; save files for persistence.'}
+        if cpu_only:
+            context['task']['local_execution'] = (
+                'CPU only. This overrides generic CUDA references in the tools and fitting interface. '
+                'Use the assigned CPU threads. NumPy, pandas, SciPy and scikit-learn are available. '
+                'Use the available packages. Research ends after selection, before Test.')
+        if hasattr(evaluation,'evidence'):
+            context['annotation'] = evaluation.annotation_status()
+        for identity in (m0, t0):
+            info = store.version(identity)[1]
+            candidate = store.create(info['kind'], identity)
+            session.check(candidate, context)
+        artifact_parent = None
+        for index in range(config['rounds']):
+            if evaluation.remaining() < 1:
+                raise BudgetExceeded('Insufficient research time to start another Task')
+            if index and hasattr(evaluation, 'prepare_next_task'):
+                evaluation.prepare_next_task()
+            if infrastructure() != frozen['code']:
+                raise RuntimeError('Frozen infrastructure changed mid-experiment')
+            if config['mode'] == 'fixed' and meta != m0:
+                raise RuntimeError('Fixed Meta invariant violated')
+            store.version(m0)
+            task_run = session.run('task', task, meta, f'T{index:02d}', context,
+                                    config.get('task_calls'), artifact_parent,
+                                    session_info=session_context(config, 'task', index))
+            runs.append(task_run)
+            failure = task_run.get('failure') or {}
+            if failure.get('category') == 'infrastructure':
+                infrastructure_failures.append(dict(run_id=task_run['run_id'], error=task_run['error'], **failure))
+                if not failure['retryable']:
+                    raise RuntimeError('Nonrecoverable Task API failure: ' + task_run['error'])
+            if task_run['status'] == 'budget_exhausted':
+                raise BudgetExceeded(task_run['error'] or 'Shared Task budget exhausted')
+            data_handoff = (task_run.get('handoff') or {}).get('reason') == 'annotation_request'
+            if index + 1 == config['rounds'] and not data_handoff:
+                break
+            if evaluation.remaining() < 1:
+                raise BudgetExceeded('Insufficient research time before Meta handoff')
+            allow_meta = config['mode'] == 'coevolve' and index + 2 < config['rounds']
+            meta_context = {**context, 'current_task': task, 'current_meta': meta, 'initial_task': t0,
+                            'mode': config['mode'], 'need_meta_successor': False,
+                            'meta_evolution_allowed': allow_meta,
+                            'next_task_call_allocation': config.get('task_calls')}
+            if data_handoff:
+                meta_context['task_handoff'] = task_run['handoff']
+            meta_run = session.run('meta', meta, meta, f'M{index:02d}', meta_context,
+                                  config.get('meta_calls'), allow_meta=allow_meta,
+                                  session_info=session_context(config, 'meta', index,
+                                                               data_request_handoff=data_handoff))
+            if meta_run['status'] == 'budget_exhausted':
+                raise BudgetExceeded(meta_run['error'] or 'Shared Meta budget exhausted')
+            submitted = meta_run['submitted']
+            failure = meta_run.get('failure') or {}
+            api_outage = meta_run['status'] == 'api_error' and failure.get('retryable') is True
+            # A crashed Meta Agent step publishes nothing, like an API outage:
+            # the existing Task continues, bounded by the same recovery limit.
+            agent_crash = meta_run['status'] == 'failed' and failure.get('category') == 'agent_process'
+            recoverable = api_outage or agent_crash
+            if failure.get('category') == 'infrastructure':
+                infrastructure_failures.append(dict(run_id=meta_run['run_id'], error=meta_run['error'], **failure))
+            consecutive_meta_failures = consecutive_meta_failures + 1 if recoverable and 'task' not in submitted else 0
+            if consecutive_meta_failures >= config['meta_recovery_limit']:
+                if api_outage:
+                    raise RuntimeError(f'Infrastructure failure: {consecutive_meta_failures} consecutive Meta API failures')
+                raise RuntimeError(f'{consecutive_meta_failures} consecutive Meta failures without a Task successor; '
+                                   'last: ' + str(meta_run['error']))
+            if 'task' not in submitted:
+                if meta_run['status'] != 'stage_deadline' and not recoverable:
+                    raise RuntimeError('Meta did not submit the required Task successor: ' + str(meta_run['error'] or meta_run['status']))
+                # No valid update is invented after a deadline or API outage.
+                # Continue the existing Agent and ledger; record
+                # this as retention, never as a new Agent version.
+                if config.get('reuse_artifacts') and task_run['artifacts']:
+                    artifact_parent = task_run['artifacts'][-1]['id']
+                journal.add('task_retained', version=task, after_run=meta_run['run_id'],
+                            reason=('Recoverable Meta API failure' if api_outage else
+                                    'Meta Agent process failed without a successor' if agent_crash else
+                                    'Meta stage deadline without a valid successor'),
+                            retention_kind=('api_failure' if api_outage else
+                                            'agent_process_failure' if agent_crash else 'stage_deadline'),
+                            consecutive_meta_failures=consecutive_meta_failures, artifact_parent=artifact_parent)
+            else:
+                task, artifact_parent = submitted['task']['version'], submitted['task']['artifact_parent']
+                if submitted['task'].get('decision') == 'retain':
+                    journal.add('task_retained', version=task, after_run=meta_run['run_id'],
+                                reason=submitted['task'].get('reason', ''),
+                                retention_kind='agent_decision', artifact_parent=artifact_parent)
+            if allow_meta:
+                parent = meta
+                meta = submitted.get('meta', {}).get('version', parent)
+                if meta != parent:
+                    journal.add('meta_handoff', parent=parent, successor=meta, after_run=meta_run['run_id'],
+                                next_meta_session=f'M{index+1:02d}')
+                else:
+                    journal.add('meta_retained', version=meta, after_run=meta_run['run_id'],
+                                reason=meta_run.get('summary'),
+                                retention_kind=('agent_decision' if meta_run['status'] == 'finished'
+                                                else meta_run['status']),
+                                next_meta_session=f'M{index+1:02d}')
+    except BudgetExceeded as exc:
+        status, error = 'budget_exhausted', str(exc)
+    except (Exception, KeyboardInterrupt) as exc:
+        status, error = 'failed', f'{type(exc).__name__}: {exc}'
+        if isinstance(exc, KeyboardInterrupt):
+            termination_requested = True
+    finally:
+        closing = Finalizer(directory, journal)
+        research_status = status
+        summary = dict(status=status, error=error, task=task_id, mode=config['mode'],
+                       research_status=research_status, budget=budget.snapshot(),
+                       attempted_task_runs=len(runs), completed_task_runs=0, infrastructure_failures=infrastructure_failures)
+        try:
+            research_wall_seconds = time.monotonic() - research_started if research_started is not None else None
+            effective_solve_seconds = closing.call('solve_time', lambda: evaluation.state.get_effective_elapsed()) if evaluation else None
+            # The official pause total also carries returned infrastructure time; report them apart.
+            infrastructure_research_seconds = getattr(evaluation, 'infrastructure_excluded_seconds', 0.0) if evaluation else None
+            evaluation_paused_seconds = closing.call(
+                'paused_time', lambda: evaluation.state.total_paused - infrastructure_research_seconds) if evaluation else None
+            official_result = closing.call('evaluation_results', evaluation.results) if evaluation else None
+            research_api_budget = budget.snapshot()
+            annotation_status = (closing.call('annotation_status', evaluation.annotation_status)
+                                 if evaluation and hasattr(evaluation, 'annotation_status') else None)
+            closing.event('exploration_end', status=status, research_wall_seconds=research_wall_seconds,
+                        effective_solve_seconds=effective_solve_seconds, budget=research_api_budget,
+                        infrastructure_excluded_seconds=infrastructure_research_seconds,
+                        annotation_status=annotation_status)
+            # Close scientific scoring before the read-only Meta review. Its clock
+            # is separate; no research deadline, ledger or artifact is reset.
+            if session:
+                session.close_research()
+            closed = evaluation is None or closing.call('evaluation_close', evaluation.close, False) is not False
+            selection_run = None
+            selection_wall_seconds = 0
+            selection_budget_before = budget.snapshot()
+            if (session and context and runs and hasattr(evaluation, 'evidence')
+                    and closed and not termination_requested and not closing.interrupted):
+                selection_started = time.monotonic()
+                closing.event('meta_final_review_start', outside_research_budget=True,
+                            seconds=config['meta_selection_seconds'], read_only=True)
+                try:
+                    closing_context = {**context, 'current_task': task, 'current_meta': meta,
+                        'initial_task': t0, 'mode': config['mode'], 'final_selection_only': True,
+                        'meta_evolution_allowed': False, 'need_meta_successor': False}
+                    selection_run = session.run('meta', meta, meta, 'M-final', closing_context,
+                                                config.get('meta_calls'), allow_meta=False)
+                except (Exception, KeyboardInterrupt) as exc:
+                    closing.event('meta_final_review_failed', error=f'{type(exc).__name__}: {exc}')
+                    if isinstance(exc, KeyboardInterrupt):
+                        termination_requested = True
+                        status, error = 'failed', 'Interrupted during final Meta selection'
+                selection_wall_seconds = time.monotonic() - selection_started
+                closing.event('meta_final_review_end', wall_seconds=selection_wall_seconds,
+                            status=selection_run['status'] if selection_run else 'failed',
+                            selection=getattr(evaluation, 'meta_selection', None))
+            selection_budget_after = budget.snapshot()
+            final_test = None
+            closing.event('final_test_skipped', reason='validation_only')
+            verdict = {'status': 'disabled', 'is_valid': None,
+                       'reason': 'Independent scientific validity review is not performed.'}
+            summary = {'status': status, 'error': error, 'mode': config['mode'], 'task': task_id,
+                       'infrastructure_failures': infrastructure_failures, 'research_status': research_status,
+                       'm0': m0, 't0': t0, 'final_meta': meta, 'final_task': task,
+                       'requested_task_runs': config['rounds'], 'budget': budget.snapshot(), 'judge': verdict,
+                       'official_result': official_result, 'gpu': gpu,
+                       'final_test': final_test, 'cpu_only': cpu_only, 'validation_only': validation_only,
+                       'research_api_budget': research_api_budget,
+                       'annotation_status': annotation_status,
+                       'meta_selection_wall_seconds': selection_wall_seconds,
+                       'meta_selection': {
+                           'status': selection_run['status'] if selection_run else 'not_completed',
+                           'error': selection_run['error'] if selection_run else None,
+                           'decision': getattr(evaluation, 'meta_selection', None),
+                           'api_usage': {k: selection_budget_after[k] - selection_budget_before[k]
+                                         for k in ('calls', 'charged_tokens', 'reported_prompt_tokens',
+                                                   'reported_completion_tokens', 'unknown_usage_calls')}},
+                       'wall_seconds': time.monotonic() - started,
+                       'research_wall_seconds': research_wall_seconds, 'judge_wall_seconds': 0,
+                       'result_policy': 'native_metrics_without_judge_v1',
+                       'effective_solve_seconds': effective_solve_seconds,
+                       'evaluation_paused_seconds': evaluation_paused_seconds,
+                       'infrastructure_excluded_seconds': infrastructure_research_seconds,
+                       'infrastructure_time': evaluation.infrastructure_time()
+                                              if hasattr(evaluation, 'infrastructure_time') else None,
+                       'release': frozen['identity'], 'restart_policy': 'Refuse existing directory. A retry must continue the same live process and cumulative ledger; no implicit reset.'}
+            summary['benchmark_protocol'] = 'naturebench-active'
+            eligible = evaluation.selection_candidates(runs)[0] if evaluation and runs else {}
+            summary.update(summarize_rounds(runs, config['rounds'], eligible, summary['meta_selection']))
+            if status == 'completed' and not (summary['all_rounds_valid'] and summary['selection_valid']):
+                summary['status'] = 'incomplete'
+                reasons = []
+                if summary['incomplete_rounds']:
+                    reasons.append('Missing successful scored rounds: ' + ', '.join(summary['incomplete_rounds']))
+                if not summary['selection_valid']:
+                    reasons.append('Missing verified final selection')
+                summary['error'] = '. '.join(reasons)
+        except (Exception, KeyboardInterrupt) as exc:
+            closing.failed('finalization', exc)
+        finally:
+            try:
+                closing.call('token_report', lambda: token_report(directory))
+                closing.event('experiment_end', **closing.update(summary))
+                closing.save(summary)
+            finally:
+                signal.signal(signal.SIGTERM, prior)
+    return summary

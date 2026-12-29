@@ -1,0 +1,17 @@
+--- a/prompt.txt
++++ b/prompt.txt
+@@ -29,6 +29,14 @@
+ 
+ Regardless of score or time pressure, follow the host scientific_validity_rules. Report limitations accurately.
+ 
++Inherited evidence (read before experimenting)
++- T00 fitted only 457 D0 records; its blend (GBR depth5 + HistGBR + GBR depth3 on an 82-feature, 5-slot padded-region encoder) scored MSE*1000=115.07 on a 100-ID agent holdout. Dev 5-fold CV on D0 was ~106-108; a single ExtraTrees baseline was 134. Extra physics features (Er*Yb, Nd*Yb, radial outer-weighting) were neutral at N=557.
++- Meta already acquired 808 stratified Q labels (see annotation_status / fetch_data for acquired Q records). Label count was the dominant bottleneck, so USE them: refit on all acquired role='train' records (D0 + acquired Q), not just D0.
++- Keep the model inside a self-contained model.py with the fixed-width 5-region padded encoder; the host probes synthetic 1-5 region inputs, so feature width must be identical in fit and predict and outer-shell/volume features must use the actual region count. Run a 1-case/1-step check (predict one record with 1, 3 and 5 regions) before any long fit.
++- Recommended cycle, stop when remaining_solve_seconds gets low: (1) fit on all acquired train records, evaluate on the existing 100-ID holdout for a like-for-like comparison with 115.07; (2) build a new internal validation set stratified over region count 1-4 and dopant-element mixes (~15-20% of acquired, no group_id overlap with training), register exact IDs with select_validation, re-evaluate; (3) only then model changes (per-region-count specialists, out-of-fold stacking instead of fixed blend weights, calibration). Always keep a valid evaluated artifact and record per evaluation: model change, training membership, validation IDs/hash, MSE*1000.
++- Derive the target yourself: log10(100+I) from each label spectrum; never use sample_id as a feature.
++
++
+ Task input:
+ ```
+ {inputs}

@@ -1,0 +1,168 @@
+"""Host-only per-run authorization, shared label ledger, and research data view.
+
+Give scientific sandboxes only `problem`; organizer files and original sources
+must never be added to their filesystem allowlist.
+"""
+from __future__ import annotations
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+import time
+from contextlib import closing
+
+from benchmarks.evidence import acquire, normalize_ids, request_payload, require_acquired, stage_ids
+from benchmarks.naturebench_active.common import stable, digest
+from benchmarks.naturebench_active.common import connect, sha256
+from rsi.common import write_json
+
+
+class Evidence:
+    def __init__(self, package, directory, *, wall_seconds, validation_policy=None):
+        if type(wall_seconds) is not int or wall_seconds < 1:
+            raise ValueError('Research wall_seconds must be a positive integer')
+        from benchmarks.naturebench_active.validation_design import validate_policy
+        validation_policy = validate_policy(validation_policy)
+        self.package=Path(package).resolve();self.directory=Path(directory).resolve()
+        self.manifest=json.loads((self.package/'metadata.json').read_text())
+        if self.manifest['task_id'] != 'MAT_05': raise ValueError('Expected MAT_05')
+        self.reference=self.package/'organizer/reference.sqlite'
+        if sha256(self.reference)!=self.manifest['reference_sha256']:raise ValueError('Organizer reference changed')
+        if sha256(self.package/'problem/data/samples.sqlite')!=self.manifest['public_sha256']:raise ValueError('Public template changed')
+        self.directory.mkdir(parents=True,exist_ok=False)
+        self.problem=self.directory/'problem'
+        shutil.copytree(self.package/'problem',self.problem)
+        self.pool=self.problem/'data/samples.sqlite';self.pool.chmod(0o644)
+        self.private=self.directory/'organizer';self.private.mkdir(mode=0o700)
+        self.ledger=self.private/'ledger.sqlite'
+        with connect(self.ledger) as db:
+            db.executescript('''
+              CREATE TABLE state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+              CREATE TABLE queries(id INTEGER PRIMARY KEY,time REAL NOT NULL,actor TEXT NOT NULL,reason TEXT NOT NULL,count INTEGER NOT NULL);
+              CREATE TABLE acquired(sample_id TEXT PRIMARY KEY,query_id INTEGER NOT NULL);
+              CREATE TABLE requests(id INTEGER PRIMARY KEY,time REAL NOT NULL,payload TEXT NOT NULL);
+            ''')
+            db.executemany('INSERT INTO state VALUES (?,?)',
+                           [('started',str(time.time())),('deadline',str(time.time()+wall_seconds)),('phase','research'),
+                            ('validation',('partial_official' if self.manifest.get('internal_validation_instances') else 'official') if self.manifest['official_validation'] else ''),
+                            ('validation_policy',stable(validation_policy)),
+                            ('task_id',self.manifest['task_id']),('reference_sha256',self.manifest['reference_sha256'])])
+        self.ledger.chmod(0o600)
+
+    def _connect(self):
+        db=sqlite3.connect(self.ledger,uri=True);db.row_factory=sqlite3.Row
+        db.execute('ATTACH DATABASE ? AS public',(str(self.pool),))
+        # A writable attachment makes private-run commits seek an exclusive
+        # lock on this shared reference, even when no reference rows changed.
+        db.execute('ATTACH DATABASE ? AS reference',(self.reference.as_uri()+'?mode=ro',))
+        return db
+
+    _ids = staticmethod(normalize_ids)
+
+    @staticmethod
+    def _research(db):
+        state=dict(db.execute('SELECT key,value FROM state'))
+        if state['phase']!='research' or time.time()>=float(state['deadline']):
+            raise ValueError('Research is closed; no further evidence acquisition or dataset changes')
+
+    def status(self):
+        with self._connect() as db:
+            used=db.execute('SELECT count(*) FROM acquired').fetchone()[0]
+            state=dict(db.execute('SELECT key,value FROM state'))
+            counts=[dict(r) for r in db.execute('SELECT instance,split,role,acquired,count(*) AS count FROM public.samples GROUP BY instance,split,role,acquired')]
+        return dict(task=self.manifest['task_id'],train_pool=self.manifest['train_pool'],
+                    initial_labels=self.manifest['D0'],annotation_budget=self.manifest['annotation_budget'],
+                    annotations_used=used,annotations_remaining=self.manifest['annotation_budget']-used,
+                    official_validation=bool(self.manifest['official_validation']),validation=state['validation'],
+                    validation_policy=json.loads(state.get('validation_policy','{"policy":"agent_selected_v1"}')),
+                    validation_design=json.loads(state['validation_design']) if 'validation_design' in state else None,
+                    phase=state['phase'],research_seconds_remaining=max(0,float(state['deadline'])-time.time()),counts=counts)
+
+    def request(self,*,actor,reason,sample_ids=None,criteria=None,count=None,run_id=None,tool_call=0):
+        payload=request_payload(actor=actor,reason=reason,sample_ids=sample_ids,criteria=criteria,count=count)
+        with self._connect() as db:
+            self._research(db)
+            for sid in payload['sample_ids']:
+                if db.execute("SELECT 1 FROM public.samples WHERE sample_id=? AND split='Q'",(sid,)).fetchone() is None:
+                    raise ValueError('Requests may refer only to Q members')
+            query=db.execute('INSERT INTO requests(time,payload) VALUES (?,?)',(time.time(),stable(payload))).lastrowid
+        return dict(request_id=query,status='pending_meta_decision',annotations_charged=0)
+
+    def query(self,sample_ids,*,actor,reason,deadline=float('inf'),run_id=None):
+        if actor!='meta':raise PermissionError('Only Meta can approve annotation acquisition')
+        with closing(self._connect()) as db, db:
+            receipt=acquire(db,sample_ids,actor=actor,reason=reason,budget=self.manifest['annotation_budget'],
+                            samples='public.samples',acquisitions='acquired',check_open=self._research)
+            db.execute('''UPDATE public.samples SET label=(SELECT label FROM reference.samples r WHERE r.sample_id=public.samples.sample_id)
+                        WHERE sample_id IN (SELECT sample_id FROM requested)''')
+        return dict(receipt,**self.status())
+
+    def select_validation(self,sample_ids,*,actor,deadline=float('inf')):
+        """Replace internal membership without choosing or diagnosing the Agent's split."""
+        if actor!='task':raise PermissionError('Only Task declares validation')
+        ids=self._ids(sample_ids)
+        if time.monotonic()>=deadline:raise TimeoutError('Evidence operation deadline expired')
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE');self._research(db)
+            stage_ids(db,ids,'validation_requested')
+            require_acquired(db,'public.samples','validation_requested')
+            requested=db.execute('''SELECT s.instance FROM validation_requested r
+                                    JOIN public.samples s USING(sample_id)''').fetchall()
+            allowed=self.manifest.get('internal_validation_instances')
+            if allowed and any(r['instance'] not in allowed for r in requested):
+                raise ValueError('This instance already has native validation')
+            official=db.execute('''SELECT 1 FROM validation_requested r JOIN public.samples s USING(sample_id)
+                WHERE s.instance IN (SELECT DISTINCT instance FROM public.samples WHERE split='V') LIMIT 1''').fetchone()
+            if official:raise ValueError('Internal validation would change an instance with native validation')
+            db.execute("""UPDATE public.samples SET role='train' WHERE role='val'
+                AND instance NOT IN (SELECT DISTINCT instance FROM public.samples WHERE split='V')""")
+            db.execute("UPDATE public.samples SET role='val' WHERE sample_id IN (SELECT sample_id FROM validation_requested)")
+            counts=dict(db.execute('SELECT role,count(*) FROM public.samples WHERE acquired=1 GROUP BY role'))
+            state='agent_sample_holdout' if ids else ''
+            if not ids and self.manifest['official_validation']:
+                state='partial_official' if self.manifest.get('internal_validation_instances') else 'official'
+            db.execute("UPDATE state SET value=? WHERE key='validation'",(state,))
+            if time.monotonic()>=deadline:raise TimeoutError('Evidence operation deadline expired')
+        return dict(declared=True,counts=counts,selection_mode='replace_internal_validation')
+
+    def fetch(self,split='train',sample_ids=None,offset=0,limit=256,*,deadline=float('inf'),pages=1):
+        if type(pages) is not int or pages!=1:
+            raise ValueError('Active NatureBench fetch returns one page; use offset/limit or public samples.sqlite')
+        from .preparation import check, file_hash, deadline_connection
+        check(deadline)
+        filters={'train':"role='train' AND acquired=1",'val':"role='val' AND acquired=1",'pool':"acquired=0",
+                 'all':'1','labeled':'acquired=1','D0':"split='D0'",'Q':"split='Q'",'V':"split='V'"}
+        if split not in filters:raise ValueError('Test is unavailable during research')
+        if type(offset) is not int or offset<0 or type(limit) is not int or not 1<=limit<=4096:raise ValueError('Invalid pagination')
+        with self._connect() as db, deadline_connection(db,deadline):
+            self._research(db)
+            clause=filters[split];params=[]
+            if sample_ids is not None:
+                ids=self._ids(sample_ids)
+                stage_ids(db,ids)
+                if db.execute('SELECT 1 FROM requested LEFT JOIN public.samples USING(sample_id) WHERE public.samples.sample_id IS NULL LIMIT 1').fetchone():
+                    raise ValueError('Unknown or private sample ID')
+                clause+=' AND sample_id IN (SELECT sample_id FROM requested)'
+            records=[dict(r) for r in db.execute(f'SELECT * FROM public.samples WHERE {clause} ORDER BY instance,ordinal LIMIT ? OFFSET ?',(*params,limit,offset))]
+            for r in records:
+                check(deadline)
+                r['inputs']=json.loads(r['inputs']);r['label']=None if r['label'] is None else json.loads(r['label'])
+        check(deadline)
+        return dict(records=records,next_offset=offset+len(records))
+
+    def stop_research(self):
+        """Close all evidence mutations before Meta's read-only selection."""
+        with self._connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if dict(db.execute('SELECT key,value FROM state'))['phase']=='research':
+                db.execute("UPDATE state SET value='selection' WHERE key='phase'")
+
+    def extend_deadline(self,seconds):
+        """Host-only: move the research deadline with the host clock (returned infrastructure time)."""
+        if not seconds>0:raise ValueError('Deadline extension must be positive')
+        with self._connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            state=dict(db.execute('SELECT key,value FROM state'))
+            if state['phase']=='research':
+                db.execute("UPDATE state SET value=? WHERE key='deadline'",(str(float(state['deadline'])+seconds),))
+
