@@ -4,6 +4,7 @@
 *.py text eol=lf
 *.md text eol=lf
 *.txt text eol=lf
+*.yml text eol=lf
 *.sh text eol=lf
 *.patch text eol=lf
 # Keep the Starter Kit's mixed line endings and source hashes intact.

@@ -5,8 +5,12 @@ from pathlib import Path
 
 AGENT_TRANSPORT_BYTES = 8 * 1024 * 1024
 
-DEFAULT_POLICY = json.loads(
-    (Path(__file__).resolve().parents[1] / 'agent/shared/context_policy.json').read_text())
+_runtime = Path(__file__).resolve().parents[1]
+_policy = _runtime / 'agent/shared/context_policy.json'
+if not _policy.exists() and _runtime.name == 'runtime':
+    # In a source checkout, start.sh has not yet copied the agent bundle.
+    _policy = _runtime.parent / 'agent/shared/context_policy.json'
+DEFAULT_POLICY = json.loads(_policy.read_text(encoding='utf-8'))
 
 
 def validate_policy(value=None):

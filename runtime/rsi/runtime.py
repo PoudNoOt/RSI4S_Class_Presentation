@@ -26,6 +26,7 @@ from benchmarks.evidence import TASK_OPS as TASK_EVIDENCE_OPS, META_OPS as META_
 HISTORY = {'list_history', 'read_record', 'read_version', 'read_artifact'}
 TASK_OPS = HISTORY | TASK_EVIDENCE_OPS | {'bash', 'python', 'evaluate', 'finish', 'llm', 'read_tool_result', 'get_time'}
 META_OPS = HISTORY | META_HISTORY | META_EVIDENCE_OPS | {'bash', 'editor', 'create_candidate', 'read_file', 'write_file', 'check_candidate', 'submit_candidate', 'finish', 'llm', 'read_tool_result', 'get_time'}
+MEMORY_OPS = {'write_run_memory', 'plan_next'}
 FINAL_SELECTION_OPS = HISTORY | META_HISTORY | {'llm', 'read_tool_result', 'finish', 'get_time',
                                  'select_final_artifact', 'finish_experiment'}
 DISTILLATION_OPS = HISTORY | META_HISTORY | {'bash', 'editor', 'llm', 'read_tool_result', 'finish', 'get_time'}
@@ -149,12 +150,13 @@ Path('result.json').write_text(json.dumps({{'result':result,'coverage':{{k:sorte
 
 class Session:
     def __init__(self, config, store, client, evaluation, gpu, journal, directory, *, research_started=None,
-                 inherited_experience=None):
+                 inherited_experience=None, memory=None):
         self.config, self.store, self.client = config, store, client
         self.evaluation, self.gpu, self.journal = evaluation, gpu, journal
         self.directory = Path(directory)
         # Notes distilled after an earlier chain task; the host shows them to research sessions.
         self.inherited_experience = inherited_experience
+        self.memory = memory
         self.check_index = 0
         self.session_info = None
         self.tool_calls = 0
@@ -363,6 +365,7 @@ class Session:
         workspace = base / 'workspace'
         artifacts, evaluations, trace, visible = [], [], [], []
         submitted = {}
+        plan = None
         protocol_feedback = None
         state, response, status, error, summary = {}, None, 'call_allocation', None, None
         failure = development = None
@@ -457,6 +460,10 @@ class Session:
             # Even a deadline reached during setup must leave a checkout to transfer.
             if not self.distillation:
                 self.check_start_time(kind)
+            if self.memory and not self.distillation:
+                memory_context = self.memory.context(kind, run_id)
+                if memory_context:
+                    context = {**context, 'memory': memory_context}
             context = {**context, 'final_submission': self.evaluation.submission_contract()}
             if hasattr(self.evaluation,'evidence') and not self.distillation:
                 context = {**context,'annotation':self.evaluation.annotation_status()}
@@ -589,9 +596,14 @@ class Session:
                     allowed = FINAL_SELECTION_OPS
                 elif self.distillation:
                     allowed = DISTILLATION_OPS
+                elif self.memory and kind == 'meta':
+                    allowed = allowed | MEMORY_OPS
                 stdout_path = None
                 if op not in allowed:
                     response = {'error': f'Capability denied for {kind}: {op}'}
+                elif (kind == 'meta' and self.memory and self.memory.pending and not self.post_research
+                      and op in ('query_labels', 'submit_candidate', 'plan_next')):
+                    response = {'error': 'Call write_run_memory before applying a new strategy.'}
                 elif op == 'llm':
                     if max_calls is not None and calls >= max_calls:
                         break
@@ -638,7 +650,18 @@ class Session:
                     continue
                 else:
                     try:
-                        if op == 'get_time':
+                        if op == 'write_run_memory':
+                            response = self.memory.write_round({k: v for k, v in request.items() if k != 'op'}, run_id)
+                        elif op == 'plan_next':
+                            proposed = self.memory.plan({k: v for k, v in request.items() if k != 'op'})
+                            publish_successors(proposed['strategy'])
+                            plan = proposed
+                            summary = plan['strategy']
+                            status = 'finished'
+                            trace.append({'turn': turn, 'request': request, 'response': {'status': 'accepted'},
+                                          'tool_call': self.tool_calls})
+                            break
+                        elif op == 'get_time':
                             response = compact_budget(self.resources(None))
                         elif op == 'read_tool_result':
                             response = tool_results.read(request)
@@ -725,6 +748,12 @@ class Session:
                         elif op in ('select_final_artifact', 'finish_experiment'):
                             if not hasattr(self.evaluation, 'evidence'):
                                 raise ValueError('Explicit final selection requires an active-label task')
+                            if 'memory' in request:
+                                if not self.memory or not self.memory.pending or op != 'finish_experiment':
+                                    raise ValueError('No final round awaits a summary')
+                                self.memory.validate_final_note(request['memory'])
+                            elif op == 'finish_experiment' and self.memory and self.memory.pending:
+                                raise ValueError('Include the last Task summary in finish_experiment.memory')
                             decision = dict(artifact=request.get('artifact'), reason=request.get('reason'),
                                             meta_version=identity, run_id=run_id, phase=phase,
                                             outside_research_budget=True, selected_at=time.time())
@@ -735,6 +764,8 @@ class Session:
                                     response = dict(status='no_submission', reason=request['reason'])
                                     self.journal.add('agent_action', run_id=run_id, version=identity,
                                                      turn=turn, request=request, response=response, tool_call=self.tool_calls)
+                                    trace.append({'turn': turn, 'request': request, 'response': response,
+                                                  'tool_call': self.tool_calls})
                                     experiment_finished = True
                                     status, summary = 'finished', request['reason']
                                     break
@@ -755,6 +786,8 @@ class Session:
                                         and not self.finish_without_submission(request.get('summary'), identity, run_id, phase)):
                                     raise ValueError('Select a validated artifact before finishing final review')
                             elif kind == 'meta':
+                                if self.memory and not self.distillation:
+                                    raise ValueError('Use write_run_memory, then plan_next to finish this Meta stage')
                                 publish_successors(request.get('summary', ''))
                             summary = request.get('summary', '')
                             status = 'finished'
@@ -886,6 +919,14 @@ class Session:
                       'api_calls': calls, 'wall_seconds': time.monotonic() - begin}
             self.store.save_record(record)
             write_json(base / 'result.json', record)
+            if self.memory and kind == 'meta' and not self.post_research:
+                changes = []
+                if plan and 'task' in submitted:
+                    before = self.store.version(context['current_task'])[1]['files']
+                    after = self.store.version(submitted['task']['version'])[1]['files']
+                    changes = sorted(name for name in before.keys() | after.keys()
+                                     if before.get(name) != after.get(name))
+                self.memory.after_meta(record, plan, changes)
             if not self.post_research:
                 try:
                     archive = publish_history(self.store.root, base, record)

@@ -5,6 +5,7 @@ from toolkit.read_tool_result import tool_info as read_result_info
 from toolkit.get_time import tool_info as time_info
 from protocol import dispatch as dispatch_tool
 from toolkit.evidence import tools as evidence_tools
+from toolkit.memory import final_note_schema, tools as memory_tools
 
 
 def history_file_tools():
@@ -43,13 +44,17 @@ def describe(context=None):
     context = context or {}
     evidence = evidence_tools('meta',context['annotation'].get('protocol')) if context.get('annotation') else []
     if context.get('final_selection_only'):
+        if context.get('memory', {}).get('round_to_summarize'):
+            for tool in evidence:
+                if tool['name'] == 'finish_experiment':
+                    tool['input_schema']['properties']['memory'] = final_note_schema()
+                    tool['input_schema']['required'].append('memory')
+                    tool['description'] += ' Include memory for the last Task. The host saves it after selection.'
         return history_tools() + history_file_tools() + [read_result_info(), time_info()] + [t for t in evidence
             if t['name'] in ('select_final_artifact', 'finish_experiment')]
-    return [bash_info(), editor_info(), read_result_info(), time_info()] + history_file_tools() + [t for t in evidence
+    return memory_tools(context) + [bash_info(), editor_info(), read_result_info(), time_info()] + history_file_tools() + [t for t in evidence
         if t['name'] not in ('select_final_artifact', 'finish_experiment')]
 
 
 def dispatch(action, context=None):
-    if (context or {}).get("annotation"):
-        return dispatch_tool(action, describe(context))
-    return dispatch_tool(action, describe())
+    return dispatch_tool(action, describe(context))

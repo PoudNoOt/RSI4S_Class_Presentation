@@ -21,6 +21,7 @@ from benchmarks.naturebench_active.release import protocol_settings
 from benchmarks.naturebench_active.runtime import ActiveEvaluation
 from rsi.evaluation import valid_score
 from rsi.freeze import code_hashes
+from rsi.schedule import MAX_ROUNDS
 
 
 def smoke(config, directory, both=False):
@@ -102,17 +103,34 @@ def balance(key):
             print('DeepSeek balance:', row['currency'], row['total_balance'])
 
 
-def main():
+def parse_args(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument('--bundle', type=Path, required=True)
-    p.add_argument('--seconds', type=int, default=1800)
+    p.add_argument('--seconds', type=int, help='Shared research budget (default: 900 seconds per requested round)')
     p.add_argument('--check', action='store_true')
     p.add_argument('--gpu', type=int)
-    p.add_argument('--rounds', type=int, default=2)
+    p.add_argument('--rounds', type=int, default=MAX_ROUNDS, help='Task stages including T00 (default: 40)')
     p.add_argument('--mode', choices=['fixed','coevolve'], default='fixed')
-    a = p.parse_args()
-    if not 1 <= a.rounds <= 40 or (a.gpu is not None and a.gpu < 0):
+    p.add_argument('--memory-mode', choices=['off', 'run', 'both'], default='both')
+    p.add_argument('--memory-root', type=Path, default=Path('/opt/mat05-starter/memory'))
+    p.add_argument('--no-publish', action='store_true', help='Read the shared snapshot without publishing results')
+    p.add_argument('--memory-snapshot', type=int, help='Use a specific shared version for evaluation (implies --no-publish)')
+    a = p.parse_args(argv)
+    if not 1 <= a.rounds <= MAX_ROUNDS or (a.gpu is not None and a.gpu < 0):
         p.error('Use 1 to 40 rounds and a nonnegative device index.')
+    if a.seconds is None:
+        a.seconds = 900 * a.rounds
+    if a.seconds < 1:
+        p.error('Use a positive shared research budget.')
+    if a.memory_snapshot is not None:
+        if a.memory_snapshot < 0 or a.memory_mode != 'both':
+            p.error('--memory-snapshot requires a nonnegative version and --memory-mode both')
+        a.no_publish = True
+    return a
+
+
+def main():
+    a = parse_args()
     if a.seconds < 1 or os.geteuid() != 0:
         p.error('Positive budget and a Linux root launcher for UID isolation are required.')
     run_id = datetime.now().strftime('mat05-%Y%m%d-%H%M%S-%f')
@@ -124,6 +142,8 @@ def main():
                budget=dict(api_calls=None, api_tokens=None), api_request_timeout_seconds=600,
                api_max_retries=3, task_calls=None, meta_calls=None, max_output_tokens='model_max',
                tasks=['MAT_05'], rounds=a.rounds, mode=a.mode, gpu=a.gpu,
+               memory_mode=a.memory_mode, memory_root=str(a.memory_root.resolve()),
+               memory_snapshot=a.memory_snapshot, publish_memory=not a.no_publish,
                cpu_only=a.gpu is None, validation_only=True,
                python=sys.executable, credentials=None,
                sandbox_resources=validate_resources(dict(cpu_affinity=sorted(os.sched_getaffinity(0))[:2],
@@ -143,6 +163,7 @@ def main():
         return
     if not sys.stdin.isatty():
         raise SystemExit('Please run from an interactive terminal.')
+    print(f'Task rounds: {a.rounds} | shared budget: {a.seconds}s | memory: {a.memory_mode}')
     key = getpass.getpass('DeepSeek key: ').strip()
     if not key or any(c.isspace() for c in key):
         raise SystemExit('Missing DeepSeek credential')

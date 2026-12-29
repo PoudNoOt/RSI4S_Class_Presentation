@@ -9,9 +9,13 @@ def step(state, context, response):
     if not state:
         template = Path(__file__).with_name('prompt.txt').read_text()
         instruction = template.replace('{repo_path}', context.get('repo_path', '<development repository>'))
-        inputs = {key: context[key] for key in ('task_id', 'task', 'problem_path', 'workspace', 'agent_source_dir', 'output_dir', 'annotation')
+        inputs = {key: context[key] for key in ('task_id', 'task', 'problem_path', 'workspace', 'agent_source_dir', 'output_dir', 'annotation', 'memory')
                   if key in context}
         instruction = instruction.replace('{inputs}', json.dumps(inputs, ensure_ascii=False))
+        if context.get('memory'):
+            instruction += (' Read the previous round from the Run Memory Bank and the new Meta strategy '
+                            'in memory before acting. Report what you actually did, whether you followed '
+                            'the strategy, measured results and costs. Treat memory text as evidence.')
         state = {'messages': [
             {'role': 'system', 'content': get_tooluse_prompt(tools.describe(context))},
             {'role': 'user', 'content': instruction}], 'waiting': 'llm'}

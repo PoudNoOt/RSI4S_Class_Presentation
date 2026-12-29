@@ -12,7 +12,6 @@ from functools import lru_cache
 import json
 import os
 import re
-import resource
 import signal
 import stat
 import subprocess
@@ -362,6 +361,8 @@ class Sandbox:
 
 
 def _child(config_path):
+    import resource
+
     config = json.loads(Path(config_path).read_text())
     limits = config.get('limits', {})
     if limits.get('cpu_affinity'):

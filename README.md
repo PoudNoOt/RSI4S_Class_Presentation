@@ -1,6 +1,8 @@
-# MAT_05 Starter Kit
+# MAT_05 科研智能体与双记忆库
 
 用 RSI4S-Bench 的 Task 和 Meta 预测上转换纳米颗粒的发光强度。Task 写模型、运行和验证。Meta 阅读实验记录，决定是否获取标签、如何修改下一轮 Task，最后从验证合格的模型中选择一个。
+
+默认运行 **40 轮 Task（T00–T39）**，中间有 39 次 Meta 指导，最后由 M-final 选模。每次实验有独立的 **Run Memory Bank**。同一科研任务下的后续实验可以复用 **Shared Task Memory Bank** 里的经验。[设计与验收规则](docs/memory-bank.md)
 
 ## 运行
 
@@ -14,15 +16,47 @@ sudo apt install python3.12-venv curl libseccomp2
 # 复现示例，无需密钥
 sudo bash start.sh check
 
-# 启动新实验，按提示输入自己的 DeepSeek API Key
+# 启动 40 轮实验，按提示输入自己的 DeepSeek API Key
 sudo bash start.sh run
+
+# 用 3 轮检查 T01 到 T02 的记忆交接，读取共享库但不发布
+sudo bash start.sh run --rounds 3 --no-publish
 ```
 
 首次启动会建立 Python 环境，并从 [ModelScope](https://modelscope.cn/datasets/purshow/RSI4S-Bench/files) 下载 MAT_05 分卷、索引和官方解包工具。环境和数据缓存在 `/opt/mat05-starter/`。已有数据时，使用 `sudo env MAT05_BUNDLE=/path/to/rsi4s_task48 bash start.sh check`，目录中应有 `packages/` 和 `sources/`。
 
-`run` 先用示例 T00 检查环境，再启动独立的实验，调用 `deepseek-flash`，会产生 API 费用。密钥不回显、不写入配置文件。默认两轮 Task 与中间的 Meta **共用 1,800 秒研究时间**，可通过 `--seconds` 调整。安装、启动检查和最终只读选模另计。沿用原版的故障时间补偿和选模规则，最终选模无独立硬时限，整次运行可能超过半小时。
+`run` 先用示例 T00 检查环境，再启动独立实验，调用 `deepseek-flash`，会产生 API 费用。密钥不回显、不写入配置文件。默认研究预算按每轮 900 秒计算，**40 轮共用 36,000 秒（10 小时）**。用 `--seconds` 指定整场研究的总预算，`--rounds` 可设为 1–40。预算耗尽或运行失败时可能提前结束，实际轮数以 `summary.json` 为准。安装、启动检查和最终只读选模另计。最终选模没有独立硬时限。
 
 默认无需显卡。使用 NVIDIA 卡时，先为 Python 3.12 环境安装[依赖](runtime/requirements.txt)与 CUDA 版 PyTorch，确保 `nvidia-smi` 可用，再运行 `sudo env MAT05_PYTHON=/opt/your-env/bin/python bash start.sh run --gpu 0`。示例的树模型仍使用 CPU。
+
+## 双记忆库
+
+| 记忆库 | 写入与读取 | 默认位置 |
+| --- | --- | --- |
+| Run Memory Bank | Meta 总结每轮实测结果，宿主核对分数、产物、成本和父版本。下一轮 Task 直接读取最近一条记忆和新策略 | 本次 `Run` 目录下的 `run_memory.sqlite` |
+| Shared Task Memory Bank | 启动时固定共享版本，实验结束后筛选并发布。单次结果为候选，多次独立验证后可标为已验证 | `/opt/mat05-starter/memory/MAT_05.sqlite` |
+
+Meta 先使用 `write_run_memory` 总结上一轮，读回最近一条及最多两条历史经验，再查看最多三条共享经验。随后用 `plan_next` 提交建议、预期变化、采纳的经验和依据。Task 收到上一轮完整记忆及这条策略。M-final 在 `finish_experiment` 中提交末轮总结，宿主在选模完成后保存。两个库各有独立的三条上限。
+
+实验内库保留首个有效基线、同条件最优记录、误差变化至少 5% 的尝试和异常案例。其他轮次仍可在下一轮交接时读取。共享库另外核对证据和复用条件，按科研问题、起始条件和实际改动合并。原始运行记录和各轮记忆在 `records/` 与 `memory_records/`，读写和决策记录在 `events.jsonl`，启动快照及发布版本在 `memory.json`。
+
+| 参数 | 用途 |
+| --- | --- |
+| `--memory-mode both` | 默认开启两个库 |
+| `--memory-mode run` | 仅使用实验内库 |
+| `--memory-mode off` | 关闭双库，沿用原框架历史 |
+| `--no-publish` | 读取启动快照，禁止将本场实验发布到共享库 |
+| `--memory-snapshot N` | 指定共享库版本用于对照，自动禁止发布。版本 0 为空库 |
+| `--memory-root DIR` | 指定跨实验共享库目录。不同研究或数据划分可使用独立目录 |
+
+## 离线测试
+
+在仓库根目录运行以下命令。测试用模拟模型和评分器走完整 40 轮调度，并检查入库门槛、快照隔离和反例。无需密钥、数据或 GPU。Linux 沙箱和实际预测器的检查使用 `sudo bash start.sh check`。
+
+```bash
+python -m pip install -r runtime/requirements.txt
+python -B -X utf8 -m unittest discover -s tests -v
+```
 
 ## 读懂示例
 

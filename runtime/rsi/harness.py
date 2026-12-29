@@ -21,6 +21,7 @@ from rsi.reporting import token_report
 from rsi.schedule import (research_budget, session_context, evolution_round_limit, meta_selection_seconds,
                           retire_stage_limits, final_inference_seconds)
 from rsi.runtime import Session
+from rsi.memory import ExperimentMemory
 from rsi.store import Store
 AGENTS = ROOT / 'agent'
 
@@ -121,7 +122,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
     runs = []
     infrastructure_failures = []
     consecutive_meta_failures = 0
-    m0 = t0 = meta = task = session = context = None
+    m0 = t0 = meta = task = session = context = memory = None
     prior = signal.getsignal(signal.SIGTERM)
     def interrupted(signum, frame):
         nonlocal termination_requested
@@ -141,6 +142,8 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
             journal.add('environment_preflight_passed',seconds=readiness['preflight_seconds'],research_clock_started=False)
         data_dir = Path(config['data_root']) / task_id
         evaluation = create_evaluation(config, task_id, data_dir, directory, gpu, journal)
+        if config.get('memory_mode', 'both') != 'off':
+            memory = ExperimentMemory(directory, config, evaluation, journal)
         evaluation.start()
         research_started = time.monotonic()
         journal.add('research_start', wall_seconds=config['budget'].get('wall_seconds'),
@@ -151,7 +154,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                      max_retries=config['api_max_retries'],
                      stop_after_action=config.get('api_stop_after_action', False))
         session = Session(config, store, client, evaluation, gpu, journal, directory / 'sessions',
-                          research_started=research_started)
+                          research_started=research_started, memory=memory)
         m0 = store.publish_seed('meta', rationale='Shared minimal generic M0')
         t0 = store.publish_seed('task', rationale='Shared minimal generic T0; no task-specific strategy')
         meta, task = m0, t0
@@ -185,6 +188,8 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                                     config.get('task_calls'), artifact_parent,
                                     session_info=session_context(config, 'task', index))
             runs.append(task_run)
+            if memory:
+                memory.observe_task(task_run)
             failure = task_run.get('failure') or {}
             if failure.get('category') == 'infrastructure':
                 infrastructure_failures.append(dict(run_id=task_run['run_id'], error=task_run['error'], **failure))
@@ -354,6 +359,9 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                 if not summary['selection_valid']:
                     reasons.append('Missing verified final selection')
                 summary['error'] = '. '.join(reasons)
+            if memory:
+                summary['memory'] = closing.call('memory_finalize', lambda: memory.finish(selection_run),
+                                                 memory.info())
         except (Exception, KeyboardInterrupt) as exc:
             closing.failed('finalization', exc)
         finally:
