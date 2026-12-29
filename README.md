@@ -6,37 +6,49 @@
 
 ## 运行
 
-使用 Ubuntu 24.04 或 WSL2 的 Ubuntu 终端，进入解压目录。首次安装需要联网。沙箱要求 Linux x86-64、Landlock ABI ≥ 3 和 seccomp。启动器通过 sudo 分配隔离用户，Agent 生成的代码在受限环境中运行。
+在 Ubuntu 24.04 或 WSL2 的 Ubuntu 终端中进入仓库目录。首次安装需要联网。运行环境需要 Linux x86-64、支持用户命名空间的内核、Bubblewrap 和 libseccomp。安装依赖后可用普通用户运行实验。
 
 ```bash
 # 首次使用且缺少系统依赖时
 sudo apt update
-sudo apt install python3.12-venv curl libseccomp2
+sudo apt install python3.12-venv curl bubblewrap libseccomp2
 
 # 复现示例，无需密钥
-sudo bash start.sh check
+bash start.sh check
 
 # 启动 40 轮实验，Task 和 Meta 默认共用本地 Qwen3-8B BF16
-sudo bash start.sh run
+bash start.sh run
 
 # 用 3 轮检查 T01 到 T02 的记忆交接，读取共享库但不发布
-sudo bash start.sh run --rounds 3 --no-publish
+bash start.sh run --rounds 3 --no-publish
 ```
 
-首次启动会建立 Python 环境，并从 [ModelScope](https://modelscope.cn/datasets/purshow/RSI4S-Bench/files) 下载 MAT_05 分卷、索引和官方解包工具。环境和数据缓存在 `/opt/mat05-starter/`。已有数据时，使用 `sudo env MAT05_BUNDLE=/path/to/rsi4s_task48 bash start.sh check`，目录中应有 `packages/` 和 `sources/`。
+首次启动会建立 Python 环境，并从 [ModelScope](https://modelscope.cn/datasets/purshow/RSI4S-Bench/files) 下载 MAT_05 分卷、索引和官方解包工具。普通用户的默认目录为 `~/.local/share/mat05-starter/`。原有 root 启动方式继续使用 `/opt/mat05-starter/`。可用 `MAT05_HOME` 指定当前用户可写的专用目录。已有数据时，使用 `MAT05_BUNDLE=/path/to/rsi4s_task48 bash start.sh check`，目录中应有 `packages/` 和 `sources/`。
 
 `run` 先用示例 T00 检查环境，再启动独立实验，使用本地 Qwen3-8B BF16。显式指定 `--model deepseek-flash` 时才会提示输入 API Key 并产生 API 费用。默认研究预算按每轮 900 秒计算，**40 轮共用 36,000 秒（10 小时）**。用 `--seconds` 指定整场研究的总预算，`--rounds` 可设为 1–40。预算耗尽或运行失败时可能提前结束，实际轮数以 `summary.json` 为准。安装、启动检查和最终只读选模另计。最终选模没有独立硬时限。
 
 本地推理使用 `/data1/users/sxp/sxp/modal/Qwen3-8B` 和 `/data1/users/sxp/.conda/envs/modal/bin/python`。Task 和 Meta 共用一个进程，每次独立传入消息。默认自动选择空闲 GPU，也可用 `--llm-gpu 1` 指定。模型加载需要至少 21 GiB 可用显存，关闭思考模式，按贪心解码，每次最多输出 4096 个 token，输入和输出共用 32768 个 token 的上下文。
 
-科学模型评测默认使用 CPU。如果需要单独使用 NVIDIA 卡进行评测，先为 Python 3.12 环境安装[依赖](runtime/requirements.txt)与 CUDA 版 PyTorch，确保 `nvidia-smi` 可用，再运行 `sudo env MAT05_PYTHON=/opt/your-env/bin/python bash start.sh run --gpu 0`。示例的树模型仍使用 CPU。
+科学模型评测默认使用 CPU。如果需要单独使用 NVIDIA 卡进行评测，先为 Python 3.12 环境安装[依赖](runtime/requirements.txt)与 CUDA 版 PyTorch，确保 `nvidia-smi` 可用，再运行 `MAT05_PYTHON=/opt/your-env/bin/python bash start.sh run --gpu 0`。示例的树模型仍使用 CPU。
+
+## Bubblewrap 隔离
+
+每次 Agent 执行、工具调用、拟合和预测都启动独立的 `bwrap` 进程。运行器隔离用户、挂载、PID、网络、IPC 和 UTS 命名空间，清空继承的环境变量，并用 seccomp 限制系统调用。命令退出时，内核清理同一 PID 命名空间内的剩余进程。宿主继续检查超时、输出大小和进程树内存。
+
+| 阶段 | 只读输入 | 可写目录 |
+| --- | --- | --- |
+| Task 与 Meta 工具 | 公开任务数据。Meta 还可读获准的历史、版本和产物 | 当前工作区。Task 可修改本轮源码，Meta 可编辑开发副本 |
+| 模型拟合 | 已授权的训练记录和输入格式样例 | 拟合工作区 |
+| 冻结预测 | 无标签验证输入、模型代码和权重 | `output/` 和 `.tmp/` |
+
+API 密钥、组织方私有标签和共享记忆数据库由宿主管理。CPU 模式不挂载 NVIDIA 设备。GPU 模式只挂载指定设备及所需的驱动节点。若 `bwrap` 缺失或系统拒绝创建命名空间，运行会停止。可先运行 `bwrap --version`，再通过 `bash start.sh check` 验证隔离和历史样例。预检报告位于启动器输出的工作目录下 `provenance/<实验 ID>/preflight/environment.json`。如果系统拒绝创建用户命名空间，请检查服务器的 Bubblewrap 和 AppArmor 配置。
 
 ## 双记忆库
 
 | 记忆库 | 写入与读取 | 默认位置 |
 | --- | --- | --- |
 | Run Memory Bank | Meta 总结每轮实测结果，宿主核对分数、产物、成本和父版本。下一轮 Task 直接读取最近一条记忆和新策略 | 本次 `Run` 目录下的 `run_memory.sqlite` |
-| Shared Task Memory Bank | 启动时固定共享版本，实验结束后筛选并发布。单次结果为候选，多次独立验证后可标为已验证 | `/opt/mat05-starter/memory/MAT_05.sqlite` |
+| Shared Task Memory Bank | 启动时固定共享版本，实验结束后筛选并发布。单次结果为候选，多次独立验证后可标为已验证 | `~/.local/share/mat05-starter/memory/MAT_05.sqlite` |
 
 Meta 先使用 `write_run_memory` 总结上一轮，读回最近一条及最多两条历史经验，再查看最多三条共享经验。随后用 `plan_next` 提交建议、预期变化、采纳的经验和依据。Task 收到上一轮完整记忆及这条策略。M-final 在 `finish_experiment` 中提交末轮总结，宿主在选模完成后保存。两个库各有独立的三条上限。
 
@@ -53,7 +65,7 @@ Meta 先使用 `write_run_memory` 总结上一轮，读回最近一条及最多�
 
 ## 离线测试
 
-在仓库根目录运行以下命令。测试用模拟模型和评分器走完整 40 轮调度，并检查入库门槛、快照隔离和反例。无需密钥、数据或 GPU。Linux 沙箱和实际预测器的检查使用 `sudo bash start.sh check`。
+在仓库根目录运行以下命令。测试用模拟模型和评分器走完整 40 轮调度，并检查入库门槛、快照隔离和反例。无需密钥、数据或 GPU。Linux 上还会实际启动 Bubblewrap 检查挂载、命名空间及超时清理。Windows 上仅运行命令构造和离线逻辑测试。实际预测器的检查使用 `bash start.sh check`。
 
 ```bash
 python -m pip install -r runtime/requirements.txt

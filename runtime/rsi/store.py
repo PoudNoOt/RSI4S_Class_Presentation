@@ -250,9 +250,9 @@ class Store:
         """Freeze the completed Task's own checkout in place; do not publish a successor."""
         source = safe_path(self.root / 'sessions', run_id) / 'agent' / 'source'
         files = hashes(source)
-        # The sandbox UID must not retain ownership of a completed archive.
-        for path in [source, *source.rglob('*')]:
-            os.chown(path, os.geteuid(), os.getegid(), follow_symlinks=False)
+        # Bubblewrap maps the invoking user. Confirm ownership before sealing.
+        if any(path.stat().st_uid != os.geteuid() for path in [source, *source.rglob('*')]):
+            raise ValueError('Unexpected owner in completed Task source')
         seal(source)
         archive = dict(run_id=run_id, path=str(source), base_version=base_version,
                        files=files, read_only=True)

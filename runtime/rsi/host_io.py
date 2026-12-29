@@ -61,11 +61,11 @@ def execute(operation, arguments):
         return files
     if operation == 'prepare_workspace':
         from rsi.sandbox import prepare_workspace
-        prepare_workspace(Path(arguments['workspace']), arguments['uid'])
+        prepare_workspace(Path(arguments['workspace']))
         return True
     if operation == 'prepare_frozen_workspace':
         from rsi.sandbox import prepare_frozen_workspace
-        prepare_frozen_workspace(Path(arguments['workspace']), arguments['uid'])
+        prepare_frozen_workspace(Path(arguments['workspace']))
         return True
     if operation == 'source_snapshot':
         from rsi.science_audit import snapshot

@@ -3,13 +3,19 @@ set -euo pipefail
 case "${1:-}" in
     check) args=(--check) ;;
     run) args=() ;;
-    *) echo 'Usage: sudo bash start.sh {check|run} [--rounds 40] [--seconds N] [--gpu 0] [--llm-gpu 1] [--model Qwen/Qwen3-8B|deepseek-flash] [--mode fixed|coevolve] [--memory-mode off|run|both] [--no-publish] [--memory-snapshot N] [--memory-root DIR]'; exit 2 ;;
+    *) echo 'Usage: bash start.sh {check|run} [--rounds 40] [--seconds N] [--gpu 0] [--llm-gpu 1] [--model Qwen/Qwen3-8B|deepseek-flash] [--mode fixed|coevolve] [--memory-mode off|run|both] [--no-publish] [--memory-snapshot N] [--memory-root DIR]'; exit 2 ;;
 esac
 shift
-if (( EUID != 0 )); then echo 'Use sudo for Linux UID isolation.' >&2; exit 1; fi
+if [[ "$(uname -s)" != Linux || ! -x /usr/bin/bwrap ]]; then
+    echo 'MAT_05 requires Linux and /usr/bin/bwrap (install the bubblewrap package).' >&2
+    exit 1
+fi
+umask 077
 src="$(cd "$(dirname "$0")" && pwd)"
-base=/opt/mat05-starter
-install -d -m 755 "$base"
+base="${MAT05_HOME:-$HOME/.local/share/mat05-starter}"
+if (( EUID == 0 )) && [[ -z "${MAT05_HOME:-}" ]]; then base=/opt/mat05-starter; fi
+mkdir -p "$base"
+base="$(realpath "$base")"
 export PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 py="${MAT05_PYTHON:-$base/venv/bin/python}"
 if [[ -z "${MAT05_PYTHON:-}" ]]; then
@@ -32,9 +38,8 @@ fi
 [[ -f "$bundle/packages/MAT_05/metadata.json" && -f "$bundle/sources/MAT_05/evaluation/evaluator.py" ]] || { echo "Missing MAT_05 in $bundle" >&2; exit 1; }
 bundle="$(realpath "$bundle")"
 work="$(mktemp -d "$base/job-XXXXXXXX")"
-chmod 755 "$work"
 cp -R "$src/runtime/." "$work/"
 cp -R "$src/agent" "$src/example/T00.py" "$src/example/T01.py" "$work/"
 cd "$work"
 echo "Workspace: $work"
-exec "$py" -B -u main.py --bundle "$bundle" "${args[@]}" "$@"
+exec "$py" -B -u main.py --bundle "$bundle" --memory-root "$base/memory" "${args[@]}" "$@"

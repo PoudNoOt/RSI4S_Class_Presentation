@@ -11,6 +11,50 @@ import time
 from benchmarks.naturebench_active.common import sha256
 from benchmarks.naturebench_active.scoring.process import NativeProcesses
 from rsi.common import ROOT, write_json
+from rsi.sandbox import Sandbox
+
+
+def check_bubblewrap(directory, gpu, cpus):
+    """Check the real launcher with private data beside the allowed inputs."""
+    root = Path(directory) / 'bubblewrap'
+    inputs = root / 'inputs'
+    inputs.mkdir(parents=True)
+    (inputs / 'readable').write_text('public')
+    (root / 'private').write_text('host-only')
+    sandbox = Sandbox(sys.executable, inputs, root / 'workspace', root / 'logs', gpu,
+                      limits={'cpu_affinity': cpus, 'threads': 1})
+    code = """
+import json, os, socket
+from pathlib import Path
+data = Path(os.environ['PROBLEM_DIR'])
+assert (data / 'readable').read_text() == 'public'
+assert not (data.parent / 'private').exists()
+assert os.getpid() == 1
+assert not os.environ.get('DEEPSEEK_API_KEY')
+assert os.environ['CUDA_VISIBLE_DEVICES'] or not list(Path('/dev').glob('nvidia*'))
+try:
+    (data / 'readable').write_text('forbidden')
+except OSError:
+    pass
+else:
+    raise RuntimeError('Input mount is writable')
+try:
+    socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+except PermissionError:
+    pass
+else:
+    raise RuntimeError('Internet socket was allowed')
+Path('probe').write_text('ok')
+print(json.dumps({name: os.readlink('/proc/self/ns/' + name)
+                  for name in ('user', 'mnt', 'pid', 'net', 'ipc', 'uts')}))
+"""
+    result = sandbox.run(code, 30)
+    if result['returncode'] or result['reason'] or not (sandbox.workspace / 'probe').is_file():
+        raise RuntimeError('Bubblewrap preflight failed: ' + result['stdout'][-1600:])
+    namespaces = json.loads(result['stdout'].splitlines()[-1])
+    if any(os.readlink('/proc/self/ns/' + name) == value for name, value in namespaces.items()):
+        raise RuntimeError('Bubblewrap did not isolate all required namespaces')
+    return dict(backend=result['confinement'], namespaces=namespaces, gpu_uuid=sandbox.gpu_uuid)
 
 
 def worker(task, source, directory, gpu, cpus):
@@ -32,6 +76,7 @@ def worker(task, source, directory, gpu, cpus):
         uuid=subprocess.check_output(['nvidia-smi','-i',str(gpu),'--query-gpu=uuid','--format=csv,noheader'],text=True,timeout=10).strip()
         return dict(torch=torch.__version__,cuda=torch.version.cuda,visible=os.environ['CUDA_VISIBLE_DEVICES'],
                     gpu_uuid=uuid,gradient=4.)
+    check('bubblewrap', lambda: check_bubblewrap(directory, gpu, cpus))
     if gpu is None:
         if task != 'MAT_05':
             raise ValueError('CPU preflight is limited to MAT_05')

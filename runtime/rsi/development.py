@@ -57,8 +57,7 @@ def distillation_readme(repo, allow_meta):
 def bash(sandbox, command, timeout):
     if not isinstance(command, str) or not command.strip():
         raise ValueError('bash requires a nonempty command string')
-    # The existing supervisor enforces UID, filesystem/network/GPU isolation,
-    # output bounds, wall time and cleanup of all background descendants.
+    # Each command runs in its own Bubblewrap namespace with a shared deadline.
     return sandbox.run(f'import os;os.execv("/bin/bash", ["bash", "-o", "pipefail", "-c", {command!r}])', timeout)
 
 
@@ -265,7 +264,7 @@ print(result)
             destination = self.store.candidate(candidate)
             shutil.rmtree(destination)
             shutil.copytree(folder, destination, ignore=shutil.ignore_patterns('__pycache__'))
-            # Writable checkout files are owned by the shell UID and mode 0600;
+            # Writable checkout files use mode 0600;
             # published versions/check subprocesses need read access.
             for path in [destination, *destination.rglob('*')]:
                 path.chmod(0o755 if path.is_dir() else 0o644)

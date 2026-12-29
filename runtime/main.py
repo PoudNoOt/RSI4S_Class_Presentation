@@ -12,7 +12,7 @@ import urllib.request
 from rsi.common import ROOT, write_json
 from rsi.harness import run_task
 from rsi.local_qwen import LocalQwen, MODEL, MAX_OUTPUT
-from rsi.sandbox import validate_resources
+from rsi.sandbox import bubblewrap_path, validate_resources
 from benchmarks.naturebench_active.release import freeze
 import numpy as np
 from collections import defaultdict
@@ -115,7 +115,7 @@ def parse_args(argv=None):
     p.add_argument('--rounds', type=int, default=MAX_ROUNDS, help='Task stages including T00 (default: 40)')
     p.add_argument('--mode', choices=['fixed','coevolve'], default='fixed')
     p.add_argument('--memory-mode', choices=['off', 'run', 'both'], default='both')
-    p.add_argument('--memory-root', type=Path, default=Path('/opt/mat05-starter/memory'))
+    p.add_argument('--memory-root', type=Path, default=Path.home() / '.local/share/mat05-starter/memory')
     p.add_argument('--no-publish', action='store_true', help='Read the shared snapshot without publishing results')
     p.add_argument('--memory-snapshot', type=int, help='Use a specific shared version for evaluation (implies --no-publish)')
     a = p.parse_args(argv)
@@ -136,8 +136,9 @@ def parse_args(argv=None):
 
 def main():
     a = parse_args()
-    if a.seconds < 1 or os.geteuid() != 0:
-        p.error('Positive budget and a Linux root launcher for UID isolation are required.')
+    if sys.platform != 'linux':
+        raise SystemExit('MAT_05 requires Linux with Bubblewrap and user namespaces.')
+    bubblewrap_path()
     run_id = datetime.now().strftime('mat05-%Y%m%d-%H%M%S-%f')
     checks = ROOT / 'provenance' / run_id
     work = checks / 'offline'

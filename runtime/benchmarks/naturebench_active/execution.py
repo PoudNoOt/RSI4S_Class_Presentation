@@ -85,10 +85,9 @@ def scientific_worker(python, task, mode, problem, workspace, logs, seconds, res
     code = code.replace('__PROBES__', repr(str(problem / 'schema_probes.jsonl')))
     code = code.replace('__MODE__', repr(mode)).replace('__TASK__', repr(task))
     sandbox = Sandbox(python, problem, workspace, logs, gpu=gpu,
-                      uid=3000000 + os.getpid(), limits=limits, frozen_workspace=mode != 'fit')
+                      limits=limits, frozen_workspace=mode != 'fit')
     result = sandbox.run(code, seconds)
-    result.update(mode=mode, uid=sandbox.uid, gpu=gpu, gpu_uuid=sandbox.gpu_uuid,
-                  confinement='RSI UID + Landlock + seccomp; '+('assigned GPU visible' if gpu is not None else 'CPU only'))
+    result.update(mode=mode, gpu=gpu, gpu_uuid=sandbox.gpu_uuid)
     write_json(logs / 'result.json', result)
     if result['returncode']:
         # Replay logs are private to the host. Return enough of this worker's

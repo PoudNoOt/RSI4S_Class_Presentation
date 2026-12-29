@@ -150,7 +150,7 @@ MAT_05 使用 `sunset_1` 的 MSE × 1000，越小越好。令上一版误差为 
 
 ## 代码与运行记录
 
-宿主管理两个 SQLite 数据库。实验内库在本次运行目录的 `run_memory.sqlite` 中，任务共享库默认位于 `/opt/mat05-starter/memory/MAT_05.sqlite`。每轮完整记录另存为 `memory_records/Txx.json`，供复核和发布时筛选。实验内库淘汰未达门槛的旧记录后，历史审计文件仍保留。运行参数见[仓库说明](../README.md)。
+宿主管理两个 SQLite 数据库。实验内库在本次运行目录的 `run_memory.sqlite` 中，普通用户的任务共享库默认位于 `~/.local/share/mat05-starter/memory/MAT_05.sqlite`。原有 root 启动方式继续使用 `/opt/mat05-starter/memory/MAT_05.sqlite`。每轮完整记录另存为 `memory_records/Txx.json`，供复核和发布时筛选。实验内库淘汰未达门槛的旧记录后，历史审计文件仍保留。运行参数见[仓库说明](../README.md)。
 
 - [Meta 工具定义](../agent/shared/toolkit/memory.py) 提供 `write_run_memory` 和 `plan_next`。前者提交轮次总结和下一步问题，后者提交策略、假设、预期方向、引用的记忆 ID 和取舍理由。
 - [运行器](../runtime/rsi/runtime.py) 在 Task 启动前按记忆 ID 从实验内库读取上一轮记录，连同新策略传入 [Task 入口](../agent/task/entry.py)。Task 的首条请求直接包含两者。
