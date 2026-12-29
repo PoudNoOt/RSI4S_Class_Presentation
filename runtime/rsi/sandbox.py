@@ -139,12 +139,18 @@ def prepare_frozen_workspace(root):
     """Only output and scratch are writable bind mounts in a frozen workspace."""
     root = Path(root)
     assert_plain_tree(root)
-    for path in [root, *root.rglob('*')]:
+    # A copied artifact may already be sealed. Create the mount points before
+    # sealing the parent so an unprivileged launcher can prepare them.
+    root.chmod(0o700)
+    try:
+        for name in ('output', '.tmp'):
+            (root / name).mkdir(exist_ok=True)
+    finally:
+        root.chmod(0o555)
+    for path in root.rglob('*'):
         path.chmod(0o555 if path.is_dir() or path.stat().st_mode & 0o111 else 0o444)
     for name in ('output', '.tmp'):
-        path = root / name
-        path.mkdir(exist_ok=True)
-        prepare_workspace(path)
+        prepare_workspace(root / name)
 
 
 def process_resources(pid):
