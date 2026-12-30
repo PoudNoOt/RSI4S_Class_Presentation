@@ -464,9 +464,10 @@ class Session:
                 memory_context = self.memory.context(kind, run_id)
                 if memory_context:
                     context = {**context, 'memory': memory_context}
-            context = {**context, 'final_submission': self.evaluation.submission_contract()}
-            if hasattr(self.evaluation,'evidence') and not self.distillation:
-                context = {**context,'annotation':self.evaluation.annotation_status()}
+            if not self.selection_only:
+                context = {**context, 'final_submission': self.evaluation.submission_contract()}
+                if hasattr(self.evaluation, 'evidence') and not self.distillation:
+                    context = {**context, 'annotation': self.evaluation.annotation_status()}
             source, manifest = self.store.version(identity)
             policy = load_policy(source / 'source')
             context = {**context, 'context_policy': policy}
@@ -510,7 +511,7 @@ class Session:
                         'Research is closed. Use list_history, read_record, read_version and read_artifact '
                         'to inspect existing evidence; list_history_files and read_history_file provide '
                         'completed model conversations and full command logs on demand. '
-                        'Then use select_final_artifact or finish_experiment. '
+                        'Then use finish_experiment with the selected artifact and your comparison. '
                         'If no eligible artifact exists, use finish with a summary explaining the missing submission. '
                         'Only read-only history access, get_time and selection are allowed. Test is unavailable.\n')
                     seal(public)
@@ -543,7 +544,7 @@ class Session:
                           'No successor is required or published in this session. Research is closed. '
                           'Only read-only history access, get_time and selection are allowed: no shell, Python tools, '
                           'file edits, training, label queries, data fetching or re-evaluation. '
-                          'Use select_final_artifact or finish_experiment with an eligible existing artifact '
+                          'Use finish_experiment with an eligible existing artifact '
                           'ID and a comparison reason. If eligible_artifacts is zero, use finish with a summary '
                           'explaining why no validated submission is available; this closes the review without Test. ' + selection_timing +
                           'API usage still counts against the same cumulative ledger and limits. Test is '
@@ -559,7 +560,7 @@ class Session:
             experience = (render_experience(self.inherited_experience)
                           if self.inherited_experience and phase in ('task_execution', 'evolution') else None)
             prompt_context = PromptContext(timing, self.resources(max_calls), tool_results,
-                                           final_submission=context['final_submission'], policy=policy,
+                                           final_submission=context.get('final_submission'), policy=policy,
                                            experience=experience)
 
             self.startup_seconds[kind] = time.monotonic() - begin

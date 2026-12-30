@@ -108,20 +108,26 @@ class Development:
             'details': 'Full records include the artifact manifests, exact evaluations and raw traces. Read by run_id.',
         })
         write_json(self.public / 'context.json', context)
+        submission_hint = (
+            'Call write_run_memory before any query_labels calls. Submit the checkout and next Task '
+            'strategy with plan_next after completing your edits and any label queries.\n'
+            if context.get('memory') else
+            'Return a final response with your rationale to submit the checkout as your chosen next Task.\n'
+        )
         (self.public / 'README.md').write_text(distillation_readme(self.repo, allow_meta) if self.distillation else (
             '# Agent development interface\n\n'
             f'Editable checkout: {self.repo}\n'
             f"Current explicit Task artifact_parent: {self.submission['task']['artifact_parent']}. "
             'This selection controls scientific file reuse independently of Agent versions.\n'
-            'Required selection: task. A final answer submits the checkout as your chosen next Task. '
+            'Required selection: task. ' + submission_hint +
             'Unchanged source retains the existing version; no file change is required. '
-            'The final summary records the reason for this choice. '
+            'State the reason for this choice at submission. '
             'Code, prompts, tools, configuration and control flow are editable.\n'
             + ('Meta self-evolution is enabled in this session. Unchanged Meta source retains its version. '
                'Edit repo/meta to publish a successor for the next Meta stage.\n'
                if allow_meta else 'Meta self-evolution is disabled in this session; only Task is published.\n') +
             'Use bash to inspect files and execute local tests. '
-            'A normal final answer triggers independent checks and publication; '
+            'Submission triggers independent checks and publication; '
             'check failures return as tool feedback for repair. Task and Meta may both remain unchanged.\n'
             'Tool calls have no count limit; they share the experiment time and model budgets. '
             'Each bundle contains entry.py, tools.py, prompt.txt and optional helpers. '

@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from test_memory import note, plan, task
+from benchmarks.naturebench_active.runtime import ActiveEvaluation
 from rsi import harness, runtime
 from rsi.common import digest
 from rsi.context import ToolResults
@@ -44,6 +45,8 @@ def io(operation, deadline, **args):
 class Evaluation:
     def __init__(self, directory):
         self.directory = directory
+        self.task = "MAT_05"
+        self.evaluation_phases = {}
         self.evidence = SimpleNamespace(problem=directory, manifest={"public_sha256": "data", "annotation_budget": 2785})
         self.source_hash = "scorer"
         self.state = SimpleNamespace(should_skip=False, total_paused=0, primary_table={"sunset_1": {"metric": "MSE_x1000"}},
@@ -69,7 +72,7 @@ class Evaluation:
         return {"annotations_remaining": 2785, "protocol": "naturebench-active"}
 
     def submission_contract(self):
-        return {}
+        return ActiveEvaluation.submission_contract(self)
 
     def validation_cohort(self, **kwargs):
         return {"samples": 100, "sha256": "val"}
@@ -103,15 +106,24 @@ class Model:
         prompts.append(messages)
         text = "\n".join(m["content"] for m in messages)
         if kind == "task":
+            assert "run.py" not in text
+            if stage == "T00":
+                assert "model.py" in text and "fit(task, records)" in text and "predict(model, records)" in text
+                assert "Call evaluate" in text
             if stage != "T00":
                 previous = f"T{int(stage[1:])-1:02d}"
                 assert f"run:fixture:{previous}" in text and "add overlap" in text
             return json.dumps({"response": "Completed the requested experiment"})
         if stage == "M-final":
-            assert "write_run_memory" not in messages[0]["content"]
+            assert "finish_experiment.memory" in text
+            for unrelated in ("write_run_memory", "plan_next", "annotation_status", "select_validation",
+                              "query_labels", "final_submission", "fit(task, records)", "predict(model, records)"):
+                assert unrelated not in text, unrelated
             return json.dumps({"tool_name": "finish_experiment", "tool_input": {
                 "artifact": "T00-A0", "reason": "Select the baseline for this test", "memory": note(39)}})
         if len(prompts) == 1:
+            assert "call write_run_memory" in text and "then call plan_next" in text
+            assert "return a final response" not in text.lower()
             return json.dumps({"tool_name": "write_run_memory", "tool_input": {
                 **note(int(stage[1:])), "next_problem": plan()["problem"]}})
         assert "Run Memory Bank" in text and "Shared Task Memory Bank" in text

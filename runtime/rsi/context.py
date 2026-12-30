@@ -79,31 +79,41 @@ class PromptContext:
                         if tool_results is not None and self.policy['archive_history'] else None)
         self.recent_scores, self.recent_errors = [], []
         self.best_score = None
-        fixed = {'host_instruction': instruction,
-                              'execution_contract': 'Bash runs with pipefail. All child processes are cleaned up '
-                              'whenever a tool call ends, even if the shell exits successfully. Run work in the '
-                              'foreground or wait for children in that same call; nohup/background jobs do not '
-                              'persist.',
-                              'scientific_validity_rules': RESEARCH_RULES,
-                              'experiment': initial_resources.get('experiment', {}),
-                              'hardware': initial_resources.get('hardware', {}),
-                              'context_settings': self.policy,
-                              'context_policy': 'Only the last host_budget is current. Tool results have call_id; '
-                              'read_tool_result recovers exact session-local records by character offset. '
-                              'Display and archival settings come from your versioned context_policy.json. '
-                              'Read pages have byte caps: '
-                              'limit is an upper bound, so always use returned next_offset. '
-                              'Old conversation may be archived with a history_archive call_id; '
-                              'read_tool_result(field=json) recovers its exact messages and previous '
-                              'archive link. Agent state and requests share an 8 MiB transport limit; '
-                              'model input remains subject to the provider context capacity. '
-                              'Raw logs and scores remain recorded. Clipped display is not the full output.'}
-        if final_submission is not None:
-            fixed['final_submission'] = final_submission
         if initial_resources.get('final_selection_only'):
-            fixed['execution_contract'] = ('Research is closed. Only history reads, get_time, model calls and '
-                'selection of an existing verified artifact are allowed. No shell, Python tools, '
-                'file edits, training, queries, data fetching, evaluation or Agent publication.')
+            fixed = {
+                'host_instruction': instruction,
+                'execution_contract': 'Only history reads, get_time, model calls and read-only selection are allowed.',
+                'scientific_validity_rules': 'Compare eligible artifacts using authorized validation evidence. '
+                                             'Report limitations and exclude scientifically invalid results.',
+                'context_policy': 'Use call_id and read_tool_result for exact records or archived messages. '
+                                  'Follow next_offset for paginated reads.',
+            }
+        else:
+            fixed = {
+                'host_instruction': instruction,
+                'execution_contract': (
+                    'Bash runs with pipefail. All child processes are cleaned up whenever a tool call ends, '
+                    'even if the shell exits successfully. Run work in the foreground or wait for children '
+                    'in that same call; nohup/background jobs do not persist.'
+                ),
+                'scientific_validity_rules': RESEARCH_RULES,
+                'experiment': initial_resources.get('experiment', {}),
+                'hardware': initial_resources.get('hardware', {}),
+                'context_settings': self.policy,
+                'context_policy': (
+                    'Only the last host_budget is current. Tool results have call_id; '
+                    'read_tool_result recovers exact session-local records by character offset. '
+                    'Display and archival settings come from your versioned context_policy.json. '
+                    'Read pages have byte caps: limit is an upper bound, so always use returned next_offset. '
+                    'Old conversation may be archived with a history_archive call_id; '
+                    'read_tool_result(field=json) recovers its exact messages and previous archive link. '
+                    'Agent state and requests share an 8 MiB transport limit; '
+                    'model input remains subject to the provider context capacity. '
+                    'Raw logs and scores remain recorded. Clipped display is not the full output.'
+                ),
+            }
+            if final_submission is not None:
+                fixed['final_submission'] = final_submission
         self.fixed = encoded(fixed)
         if experience:
             # Rendered chain notes stay readable Markdown after the static host rules.

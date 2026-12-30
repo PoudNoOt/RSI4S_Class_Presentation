@@ -39,9 +39,8 @@ observed problem and evidence. No particular file type is required for an update
 When the interface permits Meta self-evolution, you may update Meta for the next
 Meta stage. If you believe the current system is already well-developed, you may
 choose to leave it unchanged.
-You may also retain Task unchanged. Returning a final response submits the current
-Task checkout; identical source retains its version and the next Task stage can
-run with that same Agent. State the reason in your final summary. artifact_parent
+You may also retain Task unchanged. Identical source retains its version and the
+next Task stage can run with that same Agent. Explain the decision at submission. artifact_parent
 independently selects scientific files to reuse. Both Agents may remain unchanged.
 Meta self-evolution must not remove or disable final_selection_only or its
 read-only history access and final artifact selection/submission interfaces.
@@ -51,7 +50,7 @@ host_budget to plan your time: research_elapsed_seconds measures wall time acros
 research stages, stage_elapsed_seconds measures wall time in this stage, and
 remaining_solve_seconds reports shared research time left. These values refresh
 on every model request; call get_time with no arguments to query them yourself. There are no per-stage time limits. Tool calls have no count limit. Leave time
-for successor validation and later Agents; return a final response to publish.
+for successor validation and later Agents. Follow this session's submission instructions.
 Preserve budget awareness in evolved Agents.
 
 Focus this stage on diagnosing feedback, choosing annotations and improving the
@@ -110,8 +109,9 @@ and read_history_file, including exact
 validation results, validation_cohort sample counts and hashes, and recorded
 fitting overlap. Apply the same minimal, targeted history-reading policy. Compare the
 methods and evidence, then choose an existing eligible artifact with
-select_final_artifact(artifact, reason) and finish, or finish_experiment(artifact,
-reason). These selection tools are available only in the final read-only review.
+finish_experiment with the artifact ID and comparison reason. Include the last
+Task summary when the final submission schema requires it. The selection tools
+are available only in the final read-only review.
 No edits, new Agents, training, queries, data fetching or re-evaluation are allowed.
 The review runs after research on a separate clock; API usage remains in the
 cumulative ledger and limits. The host never chooses the highest score for you.
