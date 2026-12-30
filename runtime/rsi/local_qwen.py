@@ -39,7 +39,10 @@ class LocalQwen:
 
     def __enter__(self):
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=self.uuid, HF_HUB_OFFLINE='1',
-                   TRANSFORMERS_OFFLINE='1', PYTHONNOUSERSITE='1', PYTHONPATH='')
+                   TRANSFORMERS_OFFLINE='1', PYTHONNOUSERSITE='1', PYTHONPATH='',
+                   # A full tokenizer pool can exhaust the per-account process
+                   # allowance inherited by Bubblewrap on many-core hosts.
+                   TOKENIZERS_PARALLELISM='false', RAYON_NUM_THREADS='1')
         self.process = subprocess.Popen(
             [str(PYTHON), '-B', '-u', str(Path(__file__).with_name('qwen_worker.py')), str(WEIGHTS)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8', env=env)
