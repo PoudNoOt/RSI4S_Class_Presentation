@@ -35,7 +35,7 @@
 
 同一轮可能多次调用 `evaluate`。在本轮记忆中保留每次尝试的条件、结果和证据引用，分别标明触发实验内入库和共享库筛选条件的评估编号。一次自动复用的评估只计一次验证。多个条件同时满足时，在同一条轮次记录中保留多个原因。
 
-以 Meta 选定、Task 实际继承的已验证产物作为改动前版本。若没有明确的父产物，或父产物没有可比评分，保留记录但不计算相对改善。多次尝试时，Meta 用 `artifact` 指明哪次评估对应事先提出的假设。未指定时取本轮最后一次有效评分，没有有效分数时记录最后一次尝试。
+以 Meta 选定、Task 实际继承的已验证产物作为改动前版本。若没有明确的父产物，或父产物没有可比评分，保留记录但不计算相对改善。宿主自动关联本轮最后一次有效评测。没有有效分数时记录最后一次尝试及失败原因，分数留空。交接快照单独记在 `handoff_artifact`。同一轮重复提交相同的总结会返回原有记忆。
 
 ## 3. 每轮写入和下一轮读取
 
@@ -152,7 +152,7 @@ MAT_05 使用 `sunset_1` 的 MSE × 1000，越小越好。令上一版误差为 
 
 宿主管理两个 SQLite 数据库。实验内库在本次运行目录的 `run_memory.sqlite` 中，普通用户的任务共享库默认位于 `~/.local/share/mat05-starter/memory/MAT_05.sqlite`。原有 root 启动方式继续使用 `/opt/mat05-starter/memory/MAT_05.sqlite`。每轮完整记录另存为 `memory_records/Txx.json`，供复核和发布时筛选。实验内库淘汰未达门槛的旧记录后，历史审计文件仍保留。运行参数见[仓库说明](../README.md)。
 
-- [Meta 工具定义](../agent/shared/toolkit/memory.py) 提供 `write_run_memory` 和 `plan_next`。前者提交轮次总结和下一步问题，后者提交策略、假设、预期方向、引用的记忆 ID 和取舍理由。
+- [Meta 工具定义](../agent/shared/toolkit/memory.py) 提供 `write_run_memory` 和 `plan_next`。检索问题 `next_problem` 默认为本轮的 `problem`。宿主将下一轮策略自动关联到最近一条实验内记忆。采纳共享经验时，Meta 可传入本次检索返回的 `shared_memory_id`。
 - [运行器](../runtime/rsi/runtime.py) 在 Task 启动前按记忆 ID 从实验内库读取上一轮记录，连同新策略传入 [Task 入口](../agent/task/entry.py)。Task 的首条请求直接包含两者。
 - [记忆协调器](../runtime/rsi/memory.py) 汇总真实评估和预算记录，[筛选规则](../runtime/rsi/memory_policy.py) 负责比较和排序，[存储模块](../runtime/rsi/memory_store.py) 负责快照、发布与版本管理。
 - [调度程序](../runtime/rsi/harness.py) 在开始时固定共享快照，结束时写入 `memory.json`。做对照时可用 `--memory-mode off`、`--memory-mode run` 和 `--memory-snapshot N`。关闭双库后原框架的历史工具仍可用，因此这组测量的是原框架历史基线。

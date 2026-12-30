@@ -9,6 +9,7 @@ import eval_service
 from rsi.common import digest, write_json
 from rsi.schedule import final_inference_seconds as inference_limit
 from benchmarks.runtime import EvidenceEvaluation
+from benchmarks.naturebench_active.baseline import prepare_baseline
 from benchmarks.naturebench_active.execution import development_rows, scientific_worker
 from benchmarks.naturebench_active.preparation import jsonl, check, file_hash, digest as input_digest
 from benchmarks.naturebench_active.evidence import Evidence
@@ -77,6 +78,9 @@ class ActiveEvaluation(EvidenceEvaluation):
 
     def start(self):
         self.state.start_time=time.time();self.wall_deadline=time.monotonic()+self.wall_seconds
+
+    def prepare_baseline(self):
+        return prepare_baseline(self.evidence)
 
     def close(self):
         self.closed=True

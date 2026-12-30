@@ -1,8 +1,8 @@
 # NatureBench active-evidence submission: {{TASK_ID}}
 
-Use the curated active package and its acquired-label ledger. The Agent decides
-how to compare models and when to create, expand or revise internal validation.
-Test inputs are absent during research. Task may request labels;
+Use the curated active package and its acquired-label ledger. The host registers
+the initial validation cohort before T00. The Agent decides how to compare models.
+Test inputs are absent during research. Task may request labels after a valid baseline;
 only Meta may acquire Q labels. All generations share the configured total research budget.
 The submission contract exposes `evaluation_phases: {"policy":"shared_deadline_v1"}`.
 Fitting, validation and scoring each receive all time remaining before the current
@@ -10,7 +10,7 @@ evaluation/stage deadline. There are no phase quotas, reservations or separate
 phase caps. Each evaluation saves actual durations and deadlines in its feedback
 and `phase_timing.json`.
 Read annotation_status first. Official V remains available where supplied.
-For instances without V, Task may call select_validation with exact acquired
+After T00, for instances without V, Task may call select_validation with exact acquired
 D0 or Q sample IDs. Each call replaces the internal selection; include retained
 and new IDs to expand it, or pass [] to clear it. The Agent chooses or writes
 its own splitting tools. The host checks sample and group disjointness before fitting. New Q labels remain training members until explicitly selected.
@@ -23,7 +23,8 @@ Read current sample roles after declarations or queries. The host evaluation use
 acquired role='train' members for fitting and acquired role='val' members for
 validation. Label local evaluations with their actual membership.
 
-Save a self-contained `model.py` defining `fit(task, records)` and
+Use write_model with one string per source line to save a self-contained
+`model.py` defining `fit(task, records)` and
 `predict(model, records)`. The host `evaluate` operation fits it on ALL acquired
 training-role records in an isolated worker with the configured device, saves the returned pickleable
 model, then runs prediction in a different worker that can read only unlabeled

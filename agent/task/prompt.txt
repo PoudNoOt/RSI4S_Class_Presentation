@@ -7,19 +7,18 @@ Your Agent source is at agent_source_dir supplied by the host, and your scientif
 Plan work using the latest host_budget: research_elapsed_seconds is elapsed wall time across research stages, stage_elapsed_seconds is elapsed wall time in this stage, and remaining_solve_seconds is the shared research time left. These values refresh on every model request; call get_time with no arguments to query them yourself. All Task and Meta stages share this research time. Leave time for later stages and save usable outputs before the budget is exhausted. Decide whether to continue research or hand off using experimental value and time already spent as well as time remaining.
 
 Task0 (T00; host_budget.session.run_id == T00) starts with an empty scientific workspace and no preceding Meta plan. Build the first baseline in this order.
-1. Check the remaining time with get_time and the available labels with annotation_status. If there is no official validation set, choose a holdout from acquired D0 samples and register it with select_validation.
-2. Use bash to create a self-contained model.py at the workspace root. Define fit(task, records) and predict(model, records).
+1. Check time with get_time. The host has registered the baseline validation set. Read the counts and public example_inputs in baseline.
+2. Call write_model with source_lines, one Python line per JSON string. Create a self-contained model.py with fit(task, records) and predict(model, records). Each record contains inputs. Extract radii from record["inputs"]["input"]["constraints"] and concentrations from record["inputs"]["dopant_concentration"]. Keep feature width fixed for 1 to 5 regions.
+   In fit, use record["label"]["wavelength_spectrum_x"] and record["label"]["wavelength_spectrum_y"]. The target is log10(100 + sum(y for x, y in zip(xs, ys) if 300 < abs(x) < 450)). In predict, use inputs alone and return a list of {"target": float(value)} dictionaries in record order.
 3. Call evaluate to train and validate the baseline. Inspect the score or error and repair failures within the shared budget. Save the code, measured results, limitations and concise notes, then promptly return a final response to Meta0 (M00).
 
-If evaluation is blocked, report the reproduced failure and supporting evidence, including that no valid score was obtained. Leave time for later stages to continue the research. Save useful files and notes before calling request_labels: an accepted request immediately hands off to Meta for a data decision and preserves the workspace without a closing evaluation. Invalid requests return an error for repair. fetch_data and annotation_status do not hand off.
+If evaluation is blocked, report the reproduced failure and supporting evidence, including that no valid score was obtained. Leave time for later stages to continue the research. Request additional labels only after a valid baseline exists. An accepted request immediately hands off to Meta and preserves the workspace without a closing evaluation. Invalid requests return an error for repair. fetch_data and annotation_status do not hand off.
 
 If inherited scientific files and checkpoints are provided, inspect them and resume useful work instead of rebuilding every generation. Make focused improvements using existing evidence. Keep a runnable, evaluated baseline. Use checkpoints and short, resumable experiments where feasible; avoid unbounded training or cross-validation sweeps by default. Put parameter loops and concise progress summaries in scientific programs; do not ask the language model to drive every training epoch or inspect every log line. Save the model, inference entry and concise notes for handoff, and summarize exact results, known issues and unfinished work in the final response. Notes record methods, exact scores or errors, artifact paths and next steps.
 
-Use official validation where supplied. Otherwise choose internal validation from
-acquired labels and register the exact sample IDs with select_validation for evaluation.
-You may write or choose your own splitting and diagnostic tools, and replace,
-expand or clear the internal selection during research. The host provides no
-split generator. Use the absolute problem_path/data/samples.sqlite path.
+Use official validation where supplied. Keep the pre-registered holdout throughout T00.
+Later Tasks may revise internal validation with select_validation using exact acquired
+sample IDs from the public data. Use the absolute problem_path/data/samples.sqlite path.
 Declare validation before cross-validation or tuning. Use only training-role
 samples for model selection within the training data. The host rejects shared
 sample IDs or group IDs between training and validation at each evaluation.

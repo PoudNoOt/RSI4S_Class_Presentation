@@ -14,9 +14,9 @@ from rsi.harness import run_task
 from rsi.local_qwen import LocalQwen, MODEL, MAX_OUTPUT
 from rsi.sandbox import bubblewrap_path, validate_resources
 from benchmarks.naturebench_active.release import freeze
-import numpy as np
 from collections import defaultdict
 
+from benchmarks.naturebench_active.baseline import example_source
 from benchmarks.naturebench_active.common import connect
 from benchmarks.naturebench_active.release import protocol_settings
 from benchmarks.naturebench_active.runtime import ActiveEvaluation
@@ -39,24 +39,12 @@ def smoke(config, directory, both=False):
     )
     evaluation.start()
     try:
-        with connect(evaluation.evidence.pool) as db:
-            groups = defaultdict(list)
-            for sid, inputs in db.execute("SELECT sample_id, inputs FROM samples WHERE split='D0' AND acquired=1"):
-                groups[len(json.loads(inputs)["input"]["constraints"])].append(sid)
-        # T00's original split, stratified by the number of regions.
-        rng = np.random.RandomState(0)
-        holdout = []
-        for _, members in sorted(groups.items()):
-            members.sort()
-            rng.shuffle(members)
-            holdout.extend(members[:max(1, round(.18 * len(members)))])
-        holdout.sort()
-        evaluation.evidence.select_validation(holdout, actor="task")
+        evaluation.prepare_baseline()
 
         def validate(stage, expected_fit):
             workspace = directory / stage / "workspace"
             workspace.mkdir(parents=True)
-            (workspace / "model.py").write_bytes(Path(__file__).with_name(stage + ".py").read_bytes())
+            (workspace / "model.py").write_text(example_source(stage), encoding='utf-8', newline='\n')
             result = evaluation.evaluate(workspace.parent)
             audit = result["training_audit"]
             for worker in (audit["execution"], result["inference_verification"]["execution"]):
@@ -180,6 +168,9 @@ def main():
         print(row['run_id'], 'PASS' if row['passed'] else 'INCOMPLETE',
               ', '.join(row['valid_artifacts']) or str(row.get('error'))[:200])
     decision = result.get('meta_selection', {}).get('decision') or {}
+    print('Autonomous rounds:', result.get('autonomous_rounds', 0),
+          'Fallbacks:', result.get('fallback_count', 0),
+          'Rounds with valid scores:', result.get('valid_rounds', 0))
     print('Status:', result['status'], 'Validated rounds:',
           f"{result.get('completed_task_runs', 0)}/{a.rounds}", 'Selection:', decision.get('artifact'))
     if (result['status'] != 'completed' or not result.get('all_rounds_valid')

@@ -60,8 +60,8 @@ def _compact(experience):
             "change": experience["change"], "action": experience["action"],
             "start": {key: experience["start"].get(key) for key in ("model", "features", "train_size", "validation")},
             "evidence": [{"source": row["id"], "improvement_pct": row["result"]["improvement_pct"],
-                          "finding": row["note"]["finding"], "applicable_when": row["note"]["applicable_when"],
-                          "next_action": row["note"]["next_action"], "cost": row["cost"]}
+                          "finding": row["note"]["finding"], "applicable_when": row["note"].get("applicable_when"),
+                          "next_action": row["note"].get("next_action"), "cost": row["cost"]}
                          for row in representative]}
 
 
@@ -92,6 +92,7 @@ class ExperimentMemory:
                        "labels": evaluation.evidence.manifest["annotation_budget"],
                        "rounds": config["rounds"], "model": config["model"]}
         self.latest = None
+        self.last_write = None
         self.decision = None
         self.pending = None
         self.observations = {}
@@ -150,6 +151,9 @@ class ExperimentMemory:
                         "status": task["status"], "task_summary": str(task.get("summary") or "")[:1500],
                         "task_error": str(task.get("error") or "")[:500],
                         "decision": self.decision, "start": start, "attempts": attempts,
+                        "handoff_artifact": (task.get("handoff") or {}).get("artifact"),
+                        "baseline_source": task.get("baseline_source"),
+                        "fallback": task.get("fallback"),
                         "cost": _cost(task), "budget": self.budget,
                         "remaining_seconds": self.evaluation.remaining(),
                         "remaining_labels": self.evaluation.annotation_status()["annotations_remaining"],
@@ -158,6 +162,7 @@ class ExperimentMemory:
                                     "Scientific worker failed" in item["error"]) for item in attempts)}
         self.read_ids.clear()
         self.retrieved = []
+        self.last_write = None
 
     def context(self, role, stage):
         if role == "task":
@@ -183,17 +188,20 @@ class ExperimentMemory:
             raise ValueError("No completed Task awaits a memory")
         note = check_note(fields)
         attempts = self.pending["attempts"]
-        if "artifact" in note:
-            result = next((a for a in attempts if a["artifact"] == note["artifact"]), None)
-            if result is None:
-                raise ValueError("Use an artifact from this Task round")
-        else:
-            result = next((a for a in reversed(attempts) if a["score"] is not None), None)
-            if result is None and attempts:
-                result = attempts[-1]
+        # Older clients may pass a reference. It must belong to this round, but
+        # the host always chooses the evidence from the recorded evaluations.
+        supplied = note.pop("artifact", None)
+        if supplied and supplied != self.pending["handoff_artifact"] and not any(
+                a["artifact"] == supplied for a in attempts):
+            raise ValueError("Use an artifact from this Task round")
+        result = next((a for a in reversed(attempts) if a["score"] is not None), None)
+        if result is None and attempts:
+            result = attempts[-1]
         if result is None:
             result = {"artifact": None, "score": None, "scope": None, "model_hash": None, "reused": False,
                       "improvement_pct": None, "error": self.pending["task_error"], "flags": []}
+        if result["artifact"]:
+            note["artifact"] = result["artifact"]
         start = self.pending["start"]
         parent = start.get("model_hash")
         decision = self.pending["decision"] or {}
@@ -225,8 +233,14 @@ class ExperimentMemory:
 
     def write_round(self, fields, writer):
         """Meta supplies the interpretation. The host supplies and checks the evidence."""
+        if self.pending is None and self.last_write:
+            previous_writer, previous_fields, response = self.last_write
+            if previous_writer == writer and previous_fields == fields:
+                return response
+            raise ValueError("This round is already saved. Use plan_next with the returned memory.")
         fields = dict(fields)
-        problem = fields.pop("next_problem", None)
+        original = dict(fields)
+        problem = fields.pop("next_problem", fields.get("problem"))
         actions = fields.pop("available_actions", list(ACTIONS))
         if not isinstance(problem, str) or not problem.strip() or len(problem) > 800:
             raise ValueError("Specify next_problem for retrieval")
@@ -245,19 +259,36 @@ class ExperimentMemory:
                                         r["result"]["model_hash"] == current["model_hash"]), reverse=True)[:MAX_READS - 1]
         local = [self._read(row["id"], writer) for row in related]
         self.retrieved = retrieve(self.experiences.values(), problem, current, actions, labels_left, seconds_left)
-        response = {RUN_NAME: {"latest": latest, "related": local}}
+        next_operations = ["plan_next"]
+        if self.baseline:
+            next_operations.insert(0, "query_labels")
+        response = {"status": "saved", "memory_id": self.latest, "next_operations": next_operations,
+                    RUN_NAME: {"latest": latest, "related": local}}
         if self.shared:
             self.journal.add("memory_search", bank=SHARED_NAME, reader=writer, version=self.version,
                              problem=problem, actions=actions, labels_left=labels_left, seconds_left=seconds_left,
                              ids=[item["id"] for item in self.retrieved])
             response[SHARED_NAME] = {"snapshot": self.version, "matches": [_compact(i) for i in self.retrieved]}
+        self.last_write = (writer, original, response)
         return response
 
     def plan(self, fields):
         if self.pending or not self.latest:
             raise ValueError("Call write_run_memory before plan_next")
-        visible = self.read_ids | {item["id"] for item in self.retrieved}
+        fields = dict(fields)
+        shared_ids = {item["id"] for item in self.retrieved}
+        shared_id = fields.pop("shared_memory_id", None)
+        if shared_id is not None and shared_id not in shared_ids:
+            raise ValueError("Use a returned Shared Task Memory Bank ID or omit shared_memory_id")
+        if fields.get("memory_id") in (None, "none"):
+            fields["memory_id"] = shared_id or self.latest
+        visible = self.read_ids | shared_ids
         decision = check_plan(fields, visible)
+        decision["round_memory_id"] = self.latest
+        if decision["memory_id"] in shared_ids:
+            decision["shared_memory_id"] = decision["memory_id"]
+        if not self.baseline and decision["action"] != "repair":
+            raise ValueError("No valid baseline. Use action=repair and address the failed evaluation first.")
         if decision["action"] not in self.actions:
             raise ValueError("Use one of the available actions declared for retrieval")
         recent = self.run.read(self.latest)
@@ -268,6 +299,36 @@ class ExperimentMemory:
                    for row in experience["examples"]) and not decision.get("condition_differences"):
                 raise ValueError("Compare conditions in condition_differences before resolving opposing outcomes")
         return decision
+
+    def save_fallback_note(self, writer):
+        """Preserve host evidence without inventing a score or an Agent interpretation."""
+        if self.pending:
+            attempts = self.pending["attempts"]
+            scored = any(item["score"] is not None for item in attempts)
+            finding = ("See the recorded validation result." if scored else
+                       (attempts[-1]["error"] if attempts else self.pending["task_error"])
+                       or "No valid evaluation was recorded.")
+            note = dict(problem="Review the last Task outcome", action="other" if scored else "repair",
+                        change="See recorded Task artifacts and execution history.",
+                        model="See recorded model.py" if any(a["model_hash"] for a in attempts) else "Unknown",
+                        features="Not determined by the host", finding=finding, adoption="unknown")
+            record = self._record(note)
+            record.update(note_source="host_fallback", verified_evidence=False)
+            self._save(record, writer)
+
+    def recover(self, writer, reason):
+        self.save_fallback_note(writer)
+        recent = self.run.read(self.latest)
+        repair = recent["result"]["score"] is None
+        if repair:
+            strategy = ("Inspect the last evaluation error. Write a self-contained model.py using write_model, "
+                        "then call evaluate to establish a valid baseline before requesting labels.")
+        else:
+            strategy = ("Resume the validated model. Check the recorded results and test one focused "
+                        "improvement with evaluate on the same validation cohort.")
+        return dict(problem="Recover after an incomplete Meta stage", hypothesis="Verify a runnable model",
+                    action="repair" if repair else "other", expected="unknown", strategy=strategy,
+                    basis=reason, memory_id=self.latest, round_memory_id=self.latest, source="host_fallback")
 
     def validate_final_note(self, fields):
         self._record(fields)

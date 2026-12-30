@@ -36,8 +36,12 @@ class LocalQwen:
         self.directory = Path(directory)
         self.index, self.uuid = select_gpu(gpu, science_gpu)
         self.process = None
+        self.restarted = False
 
     def __enter__(self):
+        return self._start(300)
+
+    def _start(self, timeout):
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=self.uuid, HF_HUB_OFFLINE='1',
                    TRANSFORMERS_OFFLINE='1', PYTHONNOUSERSITE='1', PYTHONPATH='',
                    # A full tokenizer pool can exhaust the per-account process
@@ -47,7 +51,7 @@ class LocalQwen:
             [str(PYTHON), '-B', '-u', str(Path(__file__).with_name('qwen_worker.py')), str(WEIGHTS)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8', env=env)
         try:
-            with request_deadline(300):
+            with request_deadline(timeout):
                 self.info = self._receive()
             if self.info['model'] != MODEL or self.info['dtype'] != 'bfloat16':
                 raise RuntimeError('Unexpected inference backend')
@@ -58,6 +62,24 @@ class LocalQwen:
 
     def __exit__(self, *exc):
         self.close()
+
+    def ensure_running(self, remaining):
+        """A timed-out request closes the worker. Restart once without resetting the run ledger."""
+        if self.process is not None and self.process.poll() is None:
+            return
+        self.close()
+        if self.restarted:
+            raise APIRequestError('Local Qwen worker stopped after its single restart')
+        if remaining <= 0:
+            raise BudgetExceeded('No time remains to restart the local Qwen worker')
+        self.restarted = True
+        previous = self.info
+        self._start(min(remaining, 300))
+        keys = ('model', 'revision', 'dtype', 'context_window', 'rope_scaling', 'gpu')
+        if any(previous.get(key) != self.info.get(key) for key in keys):
+            self.close()
+            raise APIRequestError('Local Qwen configuration changed during restart')
+        self.journal.add('local_qwen_restarted', gpu_index=self.index, revision=self.info['revision'])
 
     def close(self):
         if self.process is None:
@@ -90,6 +112,8 @@ class LocalQwen:
             raise ValueError('Invalid complete-history request')
         if remaining is None or remaining <= 0:
             raise BudgetExceeded('Solve time exhausted before local inference')
+        if self.process is None or self.process.poll() is not None:
+            raise APIRequestError('Local Qwen worker is unavailable for this request')
         request = dict(model=MODEL, messages=messages, max_tokens=MAX_OUTPUT, stream=False,
                        temperature=0, enable_thinking=False)
         reserved = self.budget.reserve(messages, MAX_OUTPUT)

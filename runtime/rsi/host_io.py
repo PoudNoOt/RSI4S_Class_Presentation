@@ -42,6 +42,12 @@ def execute(operation, arguments):
         from rsi.store import artifact_signature
         signature, reusable = artifact_signature(arguments['source'])
         return dict(signature=signature, reusable=reusable)
+    if operation == 'write_model':
+        from benchmarks.naturebench_active.baseline import write_model
+        try:
+            return write_model(arguments['workspace'], arguments['source_lines'])
+        except ValueError as exc:
+            return {'error': str(exc)}
     if operation == 'hashes':
         source = Path(arguments['source'])
         assert_plain_tree(source, ignore=('.tmp', '__pycache__'))

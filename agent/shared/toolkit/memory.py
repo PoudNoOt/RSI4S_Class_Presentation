@@ -10,11 +10,10 @@ NOTE = {
     "problem": _text("Research question addressed in the completed round"),
     "action": ACTION,
     "change": _text("Actual change relative to the parent, or baseline. Describe the full bundle of changes."),
-    "model": _text("Current predictor and relevant settings"),
-    "features": _text("Current feature representation"),
+    "model": _text("Scientific predictor and relevant settings. Use unknown if no model was saved."),
+    "features": _text("Actual feature representation. Use unknown if no model was saved."),
     "finding": _text("What the measured evidence supports or contradicts, including limitations"),
     "adoption": {"type": "string", "enum": ["yes", "partial", "no", "unknown"]},
-    "artifact": _text("This round's evaluated artifact corresponding to the hypothesis, if any"),
     "diagnosis": _text("Observed errors or subgroup evidence, when available"),
     "selection": _text("Actual sampling strategy, if labels were queried"),
     "applicable_when": _text("Starting conditions for reuse, if known"),
@@ -33,25 +32,27 @@ def tools(context):
         "action": ACTION,
         "strategy": _text("Specific instructions for the next Task"),
         "basis": _text("Why this action is justified by the evidence and remaining budget"),
-        "memory_id": _text("ID of the experience you adopted, or none"),
+        "shared_memory_id": _text("Optional. Use only an ID from the returned Shared Task Memory Bank matches."),
         "condition_differences": _text("Compare starting conditions and explain any conflicting evidence"),
     }
     return [
         {"name": "write_run_memory",
          "description": ("Summarize the completed Task in the Run Memory Bank before planning. "
+                         "The host selects the evaluated artifact and keeps an unscored handoff separate. "
                          "Use host evidence, never include credentials, raw data or labels. "
                          "The host returns this round's full memory first. If shared memory is enabled, "
                          "it then returns up to three feasible experiences from the Shared Task Memory Bank."),
          "input_schema": {"type": "object", "properties": {
-             **NOTE, "next_problem": _text("Question for retrieval before the next decision"),
+             **NOTE, "next_problem": _text("Optional retrieval question. Defaults to problem."),
              "available_actions": {"type": "array", "items": ACTION}},
-             "required": REQUIRED + ["next_problem"]}},
+             "required": REQUIRED}},
         {"name": "plan_next",
          "description": ("Finish this Meta stage, publish the checked successor and give the next Task "
-                         "your strategy. Call write_run_memory first. Compare the current and historical "
-                         "conditions when advice conflicts. Action and expected direction refer to the next Task."),
+                         "your strategy. Call write_run_memory first. The host links the latest round memory. "
+                         "If no valid baseline exists use action=repair and expected=unknown. "
+                         "Compare current and historical conditions when advice conflicts."),
          "input_schema": {"type": "object", "properties": strategy,
-                          "required": [key for key in strategy if key != "condition_differences"]}},
+                          "required": [key for key in strategy if key not in ("condition_differences", "shared_memory_id")]}},
     ]
 
 

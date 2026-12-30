@@ -9,7 +9,7 @@ def step(state, context, response):
     if not state:
         template = Path(__file__).with_name('prompt.txt').read_text()
         instruction = template.replace('{repo_path}', context.get('repo_path', '<development repository>'))
-        inputs = {key: context[key] for key in ('task_id', 'task', 'problem_path', 'workspace', 'agent_source_dir', 'output_dir', 'annotation', 'memory')
+        inputs = {key: context[key] for key in ('task_id', 'task', 'problem_path', 'workspace', 'agent_source_dir', 'output_dir', 'annotation', 'baseline', 'memory')
                   if key in context}
         instruction = instruction.replace('{inputs}', json.dumps(inputs, ensure_ascii=False))
         if context.get('memory'):
@@ -27,6 +27,7 @@ def step(state, context, response):
     elif state['waiting'] == 'llm':
         text = response['text']
         state['messages'].append({'role': 'assistant', 'content': text})
+        action = {}
         try:
             action = parse_response(text)
             if 'response' in action:
@@ -37,7 +38,10 @@ def step(state, context, response):
             state['last_action'] = action
             return {'state': state, 'request': request}
         except (ValueError, KeyError, TypeError) as exc:
-            state['messages'].append({'role': 'user', 'content': str(exc)})
+            state['waiting'] = 'tool'
+            state['last_action'] = action
+            return {'state': state, 'request': {'op': 'tool_error', 'tool_name': action.get('tool_name'),
+                                                 'error': str(exc)}}
     else:
         if (context.get('session_info', {}).get('run_id') == 'T00'
                 and state.get('last_action', {}).get('tool_name') == 'evaluate'

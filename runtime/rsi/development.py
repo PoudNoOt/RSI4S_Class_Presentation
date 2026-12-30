@@ -11,6 +11,14 @@ from rsi.sandbox import Sandbox, assert_plain_tree
 from rsi.store import hashes, seal
 
 
+def reusable_parent(records):
+    """Prefer the last scored snapshot, or the last nonempty workspace for repairs."""
+    valid = {e['artifact'] for r in records for e in r.get('evaluations', []) if e.get('valid_primary_score')}
+    artifacts = [a for r in records for a in r['artifacts'] if a['files']]
+    return next((a['id'] for a in reversed(artifacts) if a['id'] in valid),
+                artifacts[-1]['id'] if artifacts else None)
+
+
 def distillation_readme(repo, allow_meta):
     return (
         '# Chain distillation interface\n\n'
@@ -90,10 +98,7 @@ class Development:
         # verification until a particular artifact is reused or submitted.
         artifacts = [a for r in records for a in r['artifacts']]
         if config.get('reuse_artifacts') and artifacts and not self.distillation:
-            valid = {e.get('artifact') for r in records for e in r.get('evaluations', [])
-                     if e.get('valid_primary_score')}
-            reusable = [a for a in artifacts if a['id'] in valid] or artifacts
-            self.submission['task']['artifact_parent'] = reusable[-1]['id']
+            self.submission['task']['artifact_parent'] = reusable_parent(records)
             write_json(self.repo / 'submission.json', self.submission)
         versions = store.root / 'versions'
         history = store.root / 'records'
@@ -134,7 +139,7 @@ class Development:
             'entry.step(state, context, response) returns {state, request}; '
             'each request uses one host operation. State is passed to the next fresh process.\n'
             'Host operations: both roles llm, finish, read_tool_result, list_history, read_record, read_version, read_artifact; '
-            'Task also bash, python, evaluate; Meta also bash, editor, create_candidate, read_file, '
+            'Task also bash, python, write_model, evaluate; Meta also bash, editor, create_candidate, read_file, '
             'write_file, check_candidate, submit_candidate. llm accepts role/content messages and returns {text}.\n'
             'The initial model-facing tools are bash/editor/read_tool_result for Meta and bash/evaluate/read_tool_result for Task.\n'
             'read_tool_result accepts call_id, field (json or stdout), offset and limit. Only results from '
@@ -175,7 +180,7 @@ class Development:
             'This field may be omitted or null; it does not copy or select files. '
             'A Meta artifact_parent must remain null.\n'
             'Files persist; shell variables/processes do not. Meta commands have a 120-second cap. '
-            'All research stages share one global time budget, with no per-stage limit or budget reset. '
+            'Research stages share one global time budget. Follow the Meta stage limits in host_budget. '
             'Each model call receives updated host_budget values. Checks/publication use the same clock. '
             'Run foreground Python scripts for syntax checks and step/response replay; '
             'these local checks are not an official scientific evaluation.\n'
@@ -183,7 +188,8 @@ class Development:
         if context.get('annotation'):
             with (self.public/'README.md').open('a') as stream:
                 stream.write('\nMAT_05 evidence tools: both roles may fetch_data and annotation_status. '
-                    'Only Meta may query_labels; Task may request_labels and select_validation. '
+                    'After a valid baseline, only Meta may query_labels and Task may request_labels. '
+                    'Task may revise internal validation after T00. '
                     'A successful Task request_labels ends that Task and hands off to Meta; '
                     'task_handoff identifies the request and its unscored workspace snapshot. '
                     'Queries share one cumulative budget across all generations. '

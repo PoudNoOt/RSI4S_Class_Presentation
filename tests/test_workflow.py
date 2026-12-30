@@ -11,11 +11,14 @@ import unittest
 from unittest.mock import patch
 
 from test_memory import note, plan, task
+from benchmarks.naturebench_active.baseline import write_model
 from benchmarks.naturebench_active.runtime import ActiveEvaluation
 from rsi import harness, runtime
 from rsi.common import digest
 from rsi.context import ToolResults
 from rsi.history_view import json_bytes
+from rsi.local_qwen import APIRequestError, LocalQwen
+from rsi.recovery import StageFailures
 from rsi.store import hashes
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +34,8 @@ def agent_step(agent, state, context, response):
 
 
 def io(operation, deadline, **args):
+    if operation == "write_model":
+        return write_model(**args)
     if operation == "hashes":
         return hashes(Path(args["source"]))
     if operation in ("snapshot", "copy"):
@@ -71,6 +76,9 @@ class Evaluation:
     def annotation_status(self):
         return {"annotations_remaining": 2785, "protocol": "naturebench-active"}
 
+    def prepare_baseline(self):
+        return dict(training_records=457, validation_records=100, example_inputs={"input": {"constraints": []}})
+
     def submission_contract(self):
         return ActiveEvaluation.submission_contract(self)
 
@@ -81,12 +89,15 @@ class Evaluation:
         index = int(directory.parents[1].name[1:])
         evaluation = task(index, 100 - index)["evaluations"][0]
         files = hashes(directory / "workspace")
+        if "model.py" not in files:
+            raise ValueError("Save self-contained model.py")
         evaluation.update(aggregate_improvement=1.0, benchmark_protocol="naturebench-active",
                           fitted_artifact={"files": files}, inference_verification={"source_files_sha256": digest(files)})
         return evaluation
 
     def selection_candidates(self, records):
-        candidates = {a["id"]: a for r in records for a in r["artifacts"]}
+        valid = {e["artifact"] for r in records for e in r["evaluations"] if e["valid_primary_score"]}
+        candidates = {a["id"]: a for r in records for a in r["artifacts"] if a["id"] in valid}
         return candidates, {"eligible": len(candidates)}
 
     def select_submission(self, records, decision):
@@ -110,6 +121,12 @@ class Model:
             if stage == "T00":
                 assert "model.py" in text and "fit(task, records)" in text and "predict(model, records)" in text
                 assert "Call evaluate" in text
+                if len(prompts) == 1:
+                    lines = ["def fit(task, records):", "    return 1.0", "def predict(model, records):",
+                             "    return [{'target': model} for row in records]"]
+                    return json.dumps({"tool_name": "write_model", "tool_input": {"source_lines": lines}})
+                if len(prompts) == 2:
+                    return json.dumps({"tool_name": "evaluate", "tool_input": {}})
             if stage != "T00":
                 previous = f"T{int(stage[1:])-1:02d}"
                 assert f"run:fixture:{previous}" in text and "add overlap" in text
@@ -131,6 +148,33 @@ class Model:
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_rejected_model_keeps_previous_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            lines = ["def fit(task, records):", "    return 1", "def predict(model, records):", "    return []"]
+            write_model(temp, lines)
+            target = Path(temp) / "model.py"
+            before = target.read_bytes()
+            for invalid in (lines[:2], ["def fit("], ["a\nb"], ["raise RuntimeError()", *lines[:2]]):
+                with self.assertRaises(ValueError):
+                    write_model(temp, invalid)
+                self.assertEqual(target.read_bytes(), before)
+
+    def test_mixed_errors_and_worker_restart(self):
+        failures = StageFailures("meta")
+        for i in range(4):
+            self.assertIsNone(failures.observe("plan_next", {"error": f"Invalid argument {i}"}))
+        self.assertIn("Five failures", failures.observe("write_run_memory", {"error": "Invalid note"}))
+
+        with patch("rsi.local_qwen.select_gpu", return_value=(0, "gpu")):
+            worker = LocalQwen(".")
+        worker.info = {"revision": "fixture", "context_window": 65536}
+        worker.journal = SimpleNamespace(add=lambda *args, **kwargs: None)
+        with patch.object(worker, "_start") as start:
+            worker.ensure_running(45)
+            start.assert_called_once_with(45)
+            with self.assertRaisesRegex(APIRequestError, "single restart"):
+                worker.ensure_running(45)
+
     def test_fetch_data_spectrum_preview_and_exact_readback(self):
         label = {"wavelength_spectrum_x": list(range(600)), "wavelength_spectrum_y": [1.25] * 600}
         records = [dict(sample_id=str(i), split="D0", role="train", acquired=1,
@@ -171,14 +215,15 @@ class WorkflowTests(unittest.TestCase):
             empty, _ = results.publish(2, dict(request, offset=10), dict(records=[], next_offset=10))
             self.assertEqual((empty["records"], empty["record_count"], empty["next_offset"]), ([], 0, 10))
 
-    def test_full_schedule(self):
+    def run_fixture(self, rounds, model=Model, evaluation=Evaluation):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             root = Path(temp)
             directory = root / "fixture"
             config = dict(mode="fixed", model="deepseek-flash", python=sys.executable, data_root=str(root),
                           memory_root=str(root / "memory"), budget=dict(solve_seconds=36000, wall_seconds=36000,
                           api_calls=None, api_tokens=None), sandbox_resources={}, naturebench_active=True)
-            stack.enter_context(patch.object(harness, "create_evaluation", return_value=Evaluation(directory)))
+            config.update(rounds=rounds, reuse_artifacts=True)
+            stack.enter_context(patch.object(harness, "create_evaluation", return_value=evaluation(directory)))
             stack.enter_context(patch.object(harness, "infrastructure", return_value={}))
             stack.enter_context(patch.object(runtime, "run_io", io))
             stack.enter_context(patch.object(runtime, "publish_history", return_value={}))
@@ -192,21 +237,99 @@ class WorkflowTests(unittest.TestCase):
             stack.enter_context(patch("rsi.store.Store.artifact", lambda store, identity, deadline=None:
                                       next(a for record in store.records() for a in record["artifacts"]
                                            if a["id"] == identity)))
-            result = harness.run_task(config, "MAT_05", directory, client_factory=Model, verify=False)
-            self.assertEqual(result["status"], "completed", result.get("error"))
-            self.assertEqual(result["completed_task_runs"], 40)
-            self.assertEqual(result["memory"]["published_version"], 1)
-            self.assertIsNone(result["memory"]["pending_round"])
-            self.assertEqual(len(list((directory / "memory_records").glob("T*.json"))), 40)
-            last = json.loads((directory / "memory_records/T39.json").read_text(encoding="utf-8"))
-            self.assertEqual(last["decision"]["stage"], "M38")
-            self.assertEqual(last["result"]["artifact"], "T39-A0")
-            self.assertEqual(result["meta_selection"]["decision"]["artifact"], "T00-A0")
+            result = harness.run_task(config, "MAT_05", directory, client_factory=model, verify=False)
+            records = {p.stem: json.loads(p.read_text(encoding="utf-8"))
+                       for p in (directory / "memory_records").glob("T*.json")}
             events = [json.loads(line) for line in (directory / "events.jsonl").read_text(encoding="utf-8").splitlines()]
-            writes = [e for e in events if e["event"] == "memory_written"]
-            self.assertEqual(len(writes), 40)
-            self.assertEqual(writes[-1]["writer"], "M-final")
-            self.assertEqual(sum(e["event"] == "memory_published" for e in events), 1)
+            return result, records, events
+
+    def test_full_schedule(self):
+        result, records, events = self.run_fixture(40)
+        self.assertEqual(result["status"], "completed", result.get("error"))
+        self.assertEqual(result["completed_task_runs"], 40)
+        self.assertEqual(result["autonomous_rounds"], 40)
+        self.assertEqual(result["fallback_count"], 0)
+        self.assertEqual(result["memory"]["published_version"], 1)
+        self.assertIsNone(result["memory"]["pending_round"])
+        self.assertEqual(len(records), 40)
+        self.assertEqual(records["T39"]["decision"]["stage"], "M38")
+        self.assertEqual(records["T39"]["result"]["artifact"], "T39-A0")
+        self.assertEqual(result["meta_selection"]["decision"]["artifact"], "T00-A0")
+        writes = [e for e in events if e["event"] == "memory_written"]
+        self.assertEqual(len(writes), 40)
+        self.assertEqual(writes[-1]["writer"], "M-final")
+        self.assertEqual(sum(e["event"] == "memory_published" for e in events), 1)
+
+    def test_failed_model_and_repeated_planning_recover(self):
+        class StuckModel(Model):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if stage == "T00":
+                    self.budget.calls += 1
+                    return '{"tool_name":"bash","tool_input":{"command":"first\nsecond"}}'
+                if stage == "M00":
+                    self.budget.calls += 1
+                    return json.dumps({"tool_name": "plan_next", "tool_input": plan("T00-A2")})
+                if stage == "T01":
+                    self.budget.calls += 1
+                    assert "run:fixture:T00" in messages[1]["content"]
+                    assert "Resume the validated model" in messages[1]["content"]
+                    return json.dumps({"response": "Continue with the inherited model"})
+                return super().complete(messages, kind, identity, remaining, **kwargs)
+
+        result, records, events = self.run_fixture(3, StuckModel)
+        self.assertEqual(result["status"], "completed", result.get("error"))
+        self.assertEqual(result["valid_rounds"], 3)
+        self.assertEqual(result["autonomous_rounds"], 1)
+        self.assertEqual(result["fallback_count"], 2)
+        self.assertEqual(records["T00"]["baseline_source"], "example_fallback")
+        self.assertEqual(records["T01"]["decision"]["round_memory_id"], records["T00"]["id"])
+        self.assertEqual(records["T00"]["note_source"], "host_fallback")
+        errors = [e["response"] for e in events if e["event"] == "agent_action" and e["response"].get("error")]
+        self.assertEqual(len(errors), 5)
+        self.assertIn("write_run_memory", errors[-2]["repair_instruction"])
+
+    def test_no_candidate_skips_final_model_call(self):
+        class RetryModel(Model):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                self.budget.calls += 1
+                return json.dumps({"tool_name": "evaluate", "tool_input": {}})
+
+        class FailedEvaluation(Evaluation):
+            def evaluate(self, directory, timeout):
+                raise ValueError("Failed to fit model")
+
+        result, records, events = self.run_fixture(1, RetryModel, FailedEvaluation)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["fallback_count"], 1)
+        self.assertEqual(result["valid_rounds"], 0)
+        self.assertEqual(result["meta_selection"]["status"], "no_submission")
+        self.assertEqual(result["meta_selection"]["api_usage"]["calls"], 0)
+        self.assertIsNone(records["T00"]["result"]["score"])
+        self.assertEqual(records["T00"]["note"]["action"], "repair")
+        self.assertFalse(any(e.get("run_id") == "M-final" and e["event"] == "agent_llm" for e in events))
+
+    def test_meta_limits_preserve_scored_model(self):
+        class Loop(Model):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if stage == "M00":
+                    self.budget.calls += 1
+                    return json.dumps({"tool_name": "get_time", "tool_input": {}})
+                if stage == "T01":
+                    self.budget.calls += 1
+                    return json.dumps({"response": "Continue with the inherited model"})
+                return super().complete(messages, kind, identity, remaining, **kwargs)
+
+        # Less than one second triggers the scheduler's startup deadline before a checkout exists.
+        for seconds, calls in ((0.1, 0), (300, 30)):
+            with self.subTest(seconds=seconds), patch.object(runtime, "META_STAGE_SECONDS", seconds):
+                result, records, events = self.run_fixture(2, Loop)
+                self.assertEqual(result["status"], "completed", result.get("error"))
+                self.assertEqual(result["fallback_count"], 1)
+                self.assertEqual(records["T01"]["start"]["artifact"], "T00-A0")
+                self.assertEqual(sum(e.get("run_id") == "M00" and e["event"] == "agent_llm"
+                                     for e in events), calls)
 
 
 if __name__ == "__main__":

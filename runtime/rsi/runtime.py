@@ -17,14 +17,15 @@ from rsi.common import encoded, write_json
 from rsi.host_io import HostIODeadline, run_io
 from rsi.history import OPS as META_HISTORY, publish as publish_history
 from rsi.evaluation import valid_score
-from rsi.development import Development, bash
+from rsi.recovery import StageFailures
+from rsi.development import Development, bash, reusable_parent
 from rsi.sandbox import Sandbox, assert_plain_tree
-from rsi.schedule import stage_timing, research_budget, meta_selection_seconds
+from rsi.schedule import META_STAGE_CALLS, META_STAGE_SECONDS, stage_timing, research_budget, meta_selection_seconds
 from rsi.store import hashes, read_text, safe_path, seal
 from benchmarks.evidence import TASK_OPS as TASK_EVIDENCE_OPS, META_OPS as META_EVIDENCE_OPS, OPS as ALL_EVIDENCE_OPS
 
 HISTORY = {'list_history', 'read_record', 'read_version', 'read_artifact'}
-TASK_OPS = HISTORY | TASK_EVIDENCE_OPS | {'bash', 'python', 'evaluate', 'finish', 'llm', 'read_tool_result', 'get_time'}
+TASK_OPS = HISTORY | TASK_EVIDENCE_OPS | {'bash', 'python', 'write_model', 'evaluate', 'finish', 'llm', 'read_tool_result', 'get_time'}
 META_OPS = HISTORY | META_HISTORY | META_EVIDENCE_OPS | {'bash', 'editor', 'create_candidate', 'read_file', 'write_file', 'check_candidate', 'submit_candidate', 'finish', 'llm', 'read_tool_result', 'get_time'}
 MEMORY_OPS = {'write_run_memory', 'plan_next'}
 FINAL_SELECTION_OPS = HISTORY | META_HISTORY | {'llm', 'read_tool_result', 'finish', 'get_time',
@@ -157,6 +158,7 @@ class Session:
         # Notes distilled after an earlier chain task; the host shows them to research sessions.
         self.inherited_experience = inherited_experience
         self.memory = memory
+        self.has_baseline = False
         self.check_index = 0
         self.session_info = None
         self.tool_calls = 0
@@ -196,7 +198,7 @@ class Session:
 
     def finish_without_submission(self, reason, identity, run_id, phase):
         """Accept an explicit final-review finish only when no validated choice exists."""
-        if not self.selection_only or not self.research_closed:
+        if not self.research_closed or self.distillation:
             return False
         eligible, comparison = self.evaluation.selection_candidates(self.store.records())
         if eligible:
@@ -336,6 +338,9 @@ class Session:
         # into a new session clock or subtract a per-stage closing reserve.
         limit = (meta_selection_seconds(self.config) if selection_only else
                  self.config.get('chain_distillation_seconds', DISTILLATION_SECONDS) if distillation else None)
+        if kind == 'meta' and not (selection_only or distillation):
+            limit = META_STAGE_SECONDS
+            max_calls = min(max_calls, META_STAGE_CALLS) if max_calls is not None else META_STAGE_CALLS
         self.selection_only = selection_only
         self.distillation = distillation
         self.stage_deadline = time.monotonic()+limit if limit is not None else None
@@ -376,6 +381,9 @@ class Session:
         dirty = experiment_finished = False
         handoff = None
         deadline_handoff = False
+        fallback = None
+        baseline_source = None
+        failures = StageFailures(kind, baseline=run_id == 'T00')
 
         def snapshot(deadline):
             attempt = base / 'attempts' / f'{len(artifacts):04d}'
@@ -386,8 +394,8 @@ class Session:
             write_json(attempt / 'artifact.json', artifact)
             return attempt, artifact
 
-        def evaluate(*, automatic=False):
-            nonlocal dirty
+        def evaluate(*, automatic=False, source='task_generated'):
+            nonlocal dirty, baseline_source
             deadline = time.monotonic() + self.evaluation_remaining()
             files = run_io('hashes', deadline, source=str(workspace))
             cohort = None
@@ -419,6 +427,12 @@ class Session:
                 feedback = {'error': f'{type(exc).__name__}: {exc}'}
             feedback.update({'artifact': artifact['id'], 'task_version': identity, 'meta_version': meta_version,
                              'snapshot': str(attempt), 'valid_primary_score': valid_score(feedback, self.evaluation.state.primary_table)})
+            if run_id == 'T00':
+                feedback['baseline_source'] = source
+                if feedback['valid_primary_score'] or not self.has_baseline:
+                    baseline_source = source
+            if feedback['valid_primary_score']:
+                self.has_baseline = True
             evaluations.append(feedback)
             write_json(attempt / 'score.json', feedback)
             # The artifact is sealed by the bounded snapshot worker. Replay outputs
@@ -426,6 +440,26 @@ class Session:
             self.journal.add('evaluation', run_id=run_id, **feedback)
             dirty = False
             return feedback
+
+        def fallback_baseline(reason):
+            from benchmarks.naturebench_active.baseline import example_source
+            source = example_source('T00')
+            written = run_io('write_model', time.monotonic()+self.evaluation_remaining(),
+                             workspace=str(workspace), source_lines=source.splitlines())
+            if written.get('error'):
+                raise ValueError(written['error'])
+            self.journal.add('baseline_fallback', run_id=run_id, reason=reason, **written)
+            return evaluate(source='example_fallback')
+
+        def recover_meta(reason):
+            # Ignore unvalidated edits and reuse only the published Task and a nonempty snapshot.
+            # A deadline may expire before the Meta checkout was created.
+            parent = reusable_parent(self.store.records()) if self.config.get('reuse_artifacts') else None
+            if parent:
+                self.store.artifact(parent, deadline=time.monotonic()+self.evaluation_remaining())
+            submitted['task'] = dict(version=context['current_task'], artifact_parent=parent,
+                                     decision='retain', reason=reason, source='host_fallback')
+            return self.memory.recover(run_id, reason) if self.memory else None
 
         def publish_successors(summary, *, deadline=None, allow_empty_experience=False):
             # Validate remaining required and optional updates before publishing.
@@ -460,6 +494,8 @@ class Session:
             # Even a deadline reached during setup must leave a checkout to transfer.
             if not self.distillation:
                 self.check_start_time(kind)
+            if hasattr(self.client, 'ensure_running'):
+                self.client.ensure_running(self.remaining())
             if self.memory and not self.distillation:
                 memory_context = self.memory.context(kind, run_id)
                 if memory_context:
@@ -467,6 +503,11 @@ class Session:
             if not self.selection_only:
                 context = {**context, 'final_submission': self.evaluation.submission_contract()}
                 if hasattr(self.evaluation, 'evidence') and not self.distillation:
+                    if run_id == 'T00':
+                        context['baseline'] = self.evaluation.prepare_baseline()
+                        self.journal.add('baseline_prepared', run_id=run_id,
+                                         cohort=self.evaluation.validation_cohort(),
+                                         training_records=context['baseline']['training_records'])
                     context = {**context, 'annotation': self.evaluation.annotation_status()}
             source, manifest = self.store.version(identity)
             policy = load_policy(source / 'source')
@@ -584,11 +625,15 @@ class Session:
                                          'limit_bytes': AGENT_TRANSPORT_BYTES}
                     response = {**protocol_feedback, 'rejected_tool_result':
                                 response.get('_tool_result') if isinstance(response, dict) else None}
+                    error = failures.observe('transport', response)
+                    if error:
+                        status = 'retry_limit'
+                        break
                     continue
                 protocol_feedback = None
                 state, request = result['state'], result['request']
                 op = request.get('op')
-                if op not in ('llm', 'finish'):
+                if op not in ('llm', 'finish', 'tool_error'):
                     # Failed/denied tool attempts count; API calls, retries and
                     # host finalization do not count as Agent tool calls.
                     self.tool_calls += 1
@@ -600,11 +645,19 @@ class Session:
                 elif self.memory and kind == 'meta':
                     allowed = allowed | MEMORY_OPS
                 stdout_path = None
-                if op not in allowed:
+                if op == 'tool_error':
+                    # The Agent could not parse or dispatch a model reply. No tool ran.
+                    response = {'error': str(request.get('error', 'Invalid tool request'))[:4000]}
+                elif op not in allowed:
                     response = {'error': f'Capability denied for {kind}: {op}'}
                 elif (kind == 'meta' and self.memory and self.memory.pending and not self.post_research
                       and op in ('query_labels', 'submit_candidate', 'plan_next')):
                     response = {'error': 'Call write_run_memory before applying a new strategy.'}
+                elif op == 'select_validation' and run_id == 'T00':
+                    response = {'error': 'T00 validation is already registered. Keep the baseline cohort and call evaluate.'}
+                elif op in ('request_labels', 'query_labels') and not self.has_baseline:
+                    response = {'error': 'A valid baseline is required before requesting or acquiring labels. '
+                                         'Repair the model and obtain a valid evaluation first.'}
                 elif op == 'llm':
                     if max_calls is not None and calls >= max_calls:
                         break
@@ -624,6 +677,10 @@ class Session:
                         rejected_path.chmod(0o444)
                         self.journal.add('agent_request_rejected', run_id=run_id, version=identity,
                                          op='llm', error=detail, raw_request=str(rejected_path))
+                        error = failures.observe('llm', response)
+                        if error:
+                            status = 'retry_limit'
+                            break
                         continue
                     messages, context_metrics = prompt_context.render(
                         prepared, self.resources(None if max_calls is None else max_calls - calls))
@@ -648,6 +705,11 @@ class Session:
                                          call=self.client.budget.calls, error=str(exc))
                     # Raw requests/responses are already recorded with call ids.
                     self.journal.add('agent_llm', run_id=run_id, version=identity, call=self.client.budget.calls)
+                    if response.get('error'):
+                        error = failures.observe('llm', response)
+                        if error:
+                            status = 'retry_limit'
+                            break
                     continue
                 else:
                     try:
@@ -686,6 +748,11 @@ class Session:
                             response = science.run(request['code'], min(seconds, self.remaining()))
                             stdout_path = response.get('log')
                             dirty = True
+                        elif op == 'write_model':
+                            response = run_io('write_model', time.monotonic()+self.remaining(),
+                                              workspace=str(workspace), source_lines=request['source_lines'])
+                            if not response.get('error'):
+                                dirty = True
                         elif op == 'evaluate':
                             response = evaluate()
                         elif op in ALL_EVIDENCE_OPS:
@@ -805,14 +872,19 @@ class Session:
                                 'Successor publication failed. This session remains open. '
                                 'Repair the required successor code/submission, then finish again; '
                                 'the same shared clock and API ledger continue.')
+                operation = (request.get('tool_name') or op) if op == 'tool_error' else op
+                stop_reason = failures.observe(operation, response)
                 record = {'turn': turn, 'request': request, 'response': response,
-                          'tool_call': self.tool_calls if op != 'finish' else None}
+                          'tool_call': self.tool_calls if op not in ('finish', 'tool_error') else None}
                 trace.append(record)
                 self.journal.add('agent_action', run_id=run_id, version=identity, **record)
                 response, tool_metrics = tool_results.publish(
                     len(tool_results.records) + 1, request, response, stdout_path=stdout_path)
                 prompt_context.observe_tool(request, response)
                 self.journal.add('tool_result_displayed', run_id=run_id, version=identity, **tool_metrics)
+                if stop_reason:
+                    status, error = 'retry_limit', stop_reason
+                    break
                 if handoff is not None:
                     status = 'finished'
                     self.journal.add('annotation_request_handoff', **handoff)
@@ -843,7 +915,7 @@ class Session:
             error = f'{type(exc).__name__}: {exc}'
         finally:
             self.finalizing = True
-            if not self.post_research and status in ('finished', 'call_allocation', 'stage_deadline') and self.evaluation.remaining() <= 0:
+            if not self.post_research and status in ('finished', 'call_allocation', 'stage_deadline', 'retry_limit') and self.evaluation.remaining() <= 0:
                 status = 'budget_exhausted'
                 error = error or 'Shared solve deadline reached'
             if self.distillation and development is not None and status == 'stage_deadline':
@@ -860,12 +932,17 @@ class Session:
                     status, error = 'failed', f'Deadline handoff validation failed: {type(exc).__name__}: {exc}'
                     failure = dict(category='handoff_validation', scope='stage')
                     self.journal.add('chain_deadline_handoff_failed', run_id=run_id, error=error)
-            elif development is not None and not self.distillation and status == 'stage_deadline' and self.remaining() > 0:
+            elif kind == 'meta' and not self.post_research and status in ('retry_limit', 'call_allocation', 'stage_deadline'):
+                reason = error or 'Meta model-call limit reached'
                 try:
-                    publish_successors('Stage deadline: publish completed, validated changes only.')
+                    plan = recover_meta(reason)
+                    fallback = dict(source='host_fallback', reason=reason)
+                    summary = plan['strategy'] if plan else 'Retain the last checked Task and continue the research.'
+                    status, error = 'finished', None
+                    self.journal.add('meta_fallback', run_id=run_id, reason=reason, submitted=submitted)
                 except Exception as exc:
-                    error = (error + '; ' if error else '') + f'Publication deferred: {type(exc).__name__}: {exc}'
-                    self.journal.add('stage_publication_deferred', run_id=run_id, error=error)
+                    status, error = 'failed', f'Meta recovery failed: {type(exc).__name__}: {exc}'
+                    self.journal.add('meta_fallback_failed', run_id=run_id, error=error)
             if kind == 'task':
                 # A data request yields before further fitting/scoring. Preserve
                 # unfinished scientific work without presenting it as evaluated.
@@ -877,6 +954,19 @@ class Session:
                         handoff['artifact'] = artifact['id']
                         self.journal.add('data_request_snapshot', run_id=run_id,
                                          artifact=artifact['id'], evaluated=False)
+                    elif (run_id == 'T00' and not self.has_baseline and status in ('finished', 'retry_limit', 'call_allocation')
+                          and self.remaining() > 0):
+                        if dirty and not failures.needs_example and (workspace / 'model.py').is_file():
+                            failures.observe('evaluate', evaluate(automatic=True))
+                        if failures.needs_example and self.remaining() > 0:
+                            reason = error or (evaluations[-1].get('error') if evaluations else None) or 'No valid baseline'
+                            fallback = dict(source='example_fallback', reason=reason)
+                            feedback = fallback_baseline(reason)
+                            status = 'finished'
+                            error = feedback.get('error') if not feedback['valid_primary_score'] else None
+                            summary = ('The host evaluated the example baseline after: ' + reason)
+                        elif not self.has_baseline:
+                            error = error or (evaluations[-1].get('error') if evaluations else None) or 'No valid baseline'
                     elif dirty and handoff is None and status != 'interrupted' and self.remaining() > 0:
                         evaluate(automatic=True)
                     elif dirty:
@@ -906,7 +996,8 @@ class Session:
             record = {'run_id': run_id, 'kind': kind, 'phase': phase,
                       'task_version': identity if kind == 'task' else submitted.get('task', {}).get('version'),
                       'meta_version': meta_version, 'executed_version': identity, 'status': status, 'error': error,
-                      'failure': failure, 'handoff': handoff,
+                      'failure': failure, 'handoff': handoff, 'fallback': fallback,
+                      'baseline_source': baseline_source, 'failed_operations': failures.total,
                       'agent_source_archive': source_archive,
                       'agent_source_archive_error': source_archive_error,
                       'summary': summary, 'artifacts': artifacts, 'evaluations': evaluations, 'trace': trace,

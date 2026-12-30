@@ -36,8 +36,9 @@ def task_context(data_dir):
             for name in ('README.md', 'data_description.md') if (problem / name).exists()}
 
 
-def summarize_rounds(runs, requested, eligible, review):
+def summarize_rounds(runs, requested, eligible, review, fallbacks=None):
     """Session closure alone says nothing about score validity."""
+    fallbacks = fallbacks or {}
     rounds = []
     by_id = {run['run_id']: run for run in runs}
     for index in range(requested):
@@ -50,14 +51,20 @@ def summarize_rounds(runs, requested, eligible, review):
         if not scores:
             reason = reason or next((e['error'] for e in reversed(run.get('evaluations', []))
                                      if e.get('error')), 'No eligible validation score')
+        prior_meta = f'M{index-1:02d}' if index else None
+        used_fallback = name in fallbacks or prior_meta in fallbacks
         rounds.append(dict(run_id=name, session_status=state, valid_artifacts=scores,
-                           passed=state == 'finished' and bool(scores), error=reason))
+                           passed=state == 'finished' and bool(scores), error=reason,
+                           baseline_source=run.get('baseline_source'), used_fallback=used_fallback))
     decision = review.get('decision') or {}
     selected = decision.get('artifact')
     selection_ok = (review.get('status') == 'finished' and
                     any(selected in row['valid_artifacts'] for row in rounds))
     missing = [row['run_id'] for row in rounds if not row['passed']]
     return dict(task_rounds=rounds, completed_task_runs=sum(row['passed'] for row in rounds),
+                autonomous_rounds=sum(row['passed'] and not row['used_fallback'] for row in rounds),
+                fallback_count=len(fallbacks), fallback_stages=fallbacks,
+                valid_rounds=sum(bool(row['valid_artifacts']) for row in rounds),
                 attempted_task_runs=len(runs), valid_score_observed=any(row['valid_artifacts'] for row in rounds),
                 all_rounds_valid=not missing, incomplete_rounds=missing, selection_valid=selection_ok)
 
@@ -120,6 +127,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
     research_started = None
     termination_requested = False
     runs = []
+    fallbacks = {}
     infrastructure_failures = []
     consecutive_meta_failures = 0
     m0 = t0 = meta = task = session = context = memory = None
@@ -188,6 +196,8 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                                     config.get('task_calls'), artifact_parent,
                                     session_info=session_context(config, 'task', index))
             runs.append(task_run)
+            if task_run.get('fallback'):
+                fallbacks[task_run['run_id']] = task_run['fallback']
             if memory:
                 memory.observe_task(task_run)
             failure = task_run.get('failure') or {}
@@ -213,6 +223,8 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                                   config.get('meta_calls'), allow_meta=allow_meta,
                                   session_info=session_context(config, 'meta', index,
                                                                data_request_handoff=data_handoff))
+            if meta_run.get('fallback'):
+                fallbacks[meta_run['run_id']] = meta_run['fallback']
             if meta_run['status'] == 'budget_exhausted':
                 raise BudgetExceeded(meta_run['error'] or 'Shared Meta budget exhausted')
             submitted = meta_run['submitted']
@@ -237,7 +249,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                 # Continue the existing Agent and ledger; record
                 # this as retention, never as a new Agent version.
                 if config.get('reuse_artifacts') and task_run['artifacts']:
-                    artifact_parent = task_run['artifacts'][-1]['id']
+                    artifact_parent = next((a['id'] for a in reversed(task_run['artifacts']) if a['files']), None)
                 journal.add('task_retained', version=task, after_run=meta_run['run_id'],
                             reason=('Recoverable Meta API failure' if api_outage else
                                     'Meta Agent process failed without a successor' if agent_crash else
@@ -296,10 +308,18 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                 session.close_research()
             closed = evaluation is None or closing.call('evaluation_close', evaluation.close, False) is not False
             selection_run = None
+            no_submission = None
             selection_wall_seconds = 0
             selection_budget_before = budget.snapshot()
-            if (session and context and runs and hasattr(evaluation, 'evidence')
-                    and closed and not termination_requested and not closing.interrupted):
+            eligible = evaluation.selection_candidates(runs)[0] if evaluation and runs else {}
+            ready = (session and context and runs and hasattr(evaluation, 'evidence')
+                     and closed and not termination_requested and not closing.interrupted)
+            if ready and not eligible:
+                no_submission = 'No eligible model passed validation. See the recorded Task evaluation errors.'
+                session.finish_without_submission(no_submission, meta, 'M-final', 'final_selection')
+                if memory:
+                    memory.save_fallback_note('M-final')
+            elif ready:
                 selection_started = time.monotonic()
                 closing.event('meta_final_review_start', outside_research_budget=True,
                             seconds=config['meta_selection_seconds'], read_only=True)
@@ -333,8 +353,9 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                        'annotation_status': annotation_status,
                        'meta_selection_wall_seconds': selection_wall_seconds,
                        'meta_selection': {
-                           'status': selection_run['status'] if selection_run else 'not_completed',
-                           'error': selection_run['error'] if selection_run else None,
+                           'status': selection_run['status'] if selection_run else
+                                     ('no_submission' if no_submission else 'not_completed'),
+                           'error': selection_run['error'] if selection_run else no_submission,
                            'decision': getattr(evaluation, 'meta_selection', None),
                            'api_usage': {k: selection_budget_after[k] - selection_budget_before[k]
                                          for k in ('calls', 'charged_tokens', 'reported_prompt_tokens',
@@ -349,8 +370,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                                               if hasattr(evaluation, 'infrastructure_time') else None,
                        'release': frozen['identity'], 'restart_policy': 'Refuse existing directory. A retry must continue the same live process and cumulative ledger; no implicit reset.'}
             summary['benchmark_protocol'] = 'naturebench-active'
-            eligible = evaluation.selection_candidates(runs)[0] if evaluation and runs else {}
-            summary.update(summarize_rounds(runs, config['rounds'], eligible, summary['meta_selection']))
+            summary.update(summarize_rounds(runs, config['rounds'], eligible, summary['meta_selection'], fallbacks))
             if status == 'completed' and not (summary['all_rounds_valid'] and summary['selection_valid']):
                 summary['status'] = 'incomplete'
                 reasons = []

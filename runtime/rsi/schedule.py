@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 
 MAX_ROUNDS = 40
+META_STAGE_SECONDS = 300
+META_STAGE_CALLS = 30
 STAGE_POLICY = 'shared_research_budget_v1'
 
 ROUND_LIMIT_GUIDANCE = (
@@ -17,11 +19,11 @@ TASK_TIMING = (
     'reports the shared research time left. research_elapsed_seconds and stage_elapsed_seconds '
     'report elapsed wall time across research and in the current stage. '
     'The host refreshes these values on every model request; get_time queries the same clock. '
-    'There are no per-stage time limits or closing reserves. '
+    'Task uses the shared clock with no separate time limit or closing reserve. '
     'Choose when to hand off within that shared budget; handoff never resets it. '
     'evaluate returns feedback without handing off. A final response ends this Task stage. '
     'A successfully recorded request_labels also ends this Task and hands off to Meta to decide '
-    'the data request, without requiring a scored baseline. Save notes before requesting; '
+    'the data request. A valid baseline is required before requesting labels. Save notes before requesting; '
     'the host preserves an unscored workspace snapshot instead of running a closing evaluation. '
     'Invalid requests and ordinary fetch_data/annotation_status reads do not hand off. '
     'There is no tool-call count limit. Tool use consumes shared time and model calls. '
@@ -34,8 +36,8 @@ TASK0_TIMING = (
     'can begin improving the Agent and workflow. Use get_time() with no arguments to check '
     'elapsed research time, time spent in this stage and remaining shared time; use these facts '
     'to keep T00 brief and leave room for subsequent evolution. '
-    'Create a self-contained model.py in the workspace root with fit(task, records) and '
-    'predict(model, records). Register internal validation when needed, then call evaluate '
+    'Use write_model to create model.py in the workspace root with fit(task, records) and '
+    'predict(model, records). Keep the registered validation cohort and call evaluate '
     'to train and score the first baseline. '
     'Once you have a runnable baseline with a valid evaluation, save the code, results and '
     'concise notes, then promptly return a final response to hand off to Meta0 (M00). '
@@ -49,7 +51,8 @@ TASK0_TIMING = (
 META_TIMING = (
     'All Task and Meta stages share the experiment budget. host_budget reports the current '
     'shared remaining_solve_seconds, research_elapsed_seconds and stage_elapsed_seconds, '
-    'with no per-stage time limits or closing reserves. Elapsed values measure wall time; '
+    f'with at most {META_STAGE_SECONDS} seconds and {META_STAGE_CALLS} model calls per research Meta stage. '
+    'Elapsed values measure wall time; '
     'get_time queries the same live clock. '
     'Checks and publication consume that same budget; handoff never resets it. '
     'The host validates the selected Task and any permitted Meta update at submission. '
@@ -113,7 +116,8 @@ def research_budget(config):
     clock = 'wall-clock' if wall is not None else 'effective solve-time'
     result = {'shared_by_all_task_and_meta_stages': True,
             'stage_policy': STAGE_POLICY,
-            'per_stage_time_limits': False,
+            'per_stage_time_limits': True,
+            'meta_stage_seconds': META_STAGE_SECONDS, 'meta_stage_calls': META_STAGE_CALLS,
             'description': f'All stages share one {seconds / 3600:g}-hour ({seconds}-second) {clock} research race.',
             'solve_seconds': config['budget']['solve_seconds'],
             'wall_seconds': wall,

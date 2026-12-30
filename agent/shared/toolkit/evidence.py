@@ -33,7 +33,7 @@ def tools(role, protocol=None):
         shared += [
             {'name':'select_validation','description':'Register the exact acquired sample IDs to use for internal validation where official V is absent. Each call replaces the selection; [] clears it. Choose your own splitting tools and revise the selection during research. The host checks sample ID and group ID disjointness before fitting. Official V stays unchanged. Read current roles through the public data interface. Pass sample_ids or a workspace sample_ids_file.',
              'input_schema':{'type':'object','properties':ids,'required':[]}},
-            {'name':'request_labels','description':'Request additional data/labels by proposing sample IDs or an information gap to Meta. An accepted request immediately ends this Task stage and starts the next Meta stage within the shared research budget, even without an evaluated baseline. Save useful files and notes before calling. Meta decides whether, what, how many and when to annotate; this request itself charges no labels. Invalid requests return an error without handing off.',
+            {'name':'request_labels','description':'After a valid baseline, propose sample IDs or an information gap to Meta. An accepted request ends this Task and starts the next Meta stage. Save useful files and notes first. Meta decides whether, what, how many and when to annotate. This request itself charges no labels. Invalid requests return an error without handing off.',
              'input_schema':{'type':'object','properties':{**ids,'criteria':{'type':'string'},'count':{'type':'integer'},'reason':{'type':'string'}},'required':['reason']}},
         ]
     return shared

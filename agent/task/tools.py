@@ -8,11 +8,23 @@ from toolkit.evidence import tools as evidence_tools
 
 def describe(context=None):
     annotation=(context or {}).get('annotation') or {}
+    evidence = evidence_tools('task', annotation.get('protocol')) if annotation else []
+    if (context or {}).get('baseline'):
+        evidence = [tool for tool in evidence if tool['name'] != 'select_validation']
     return [bash_info(), read_result_info(), time_info(), {
+        'name': 'write_model',
+        'description': ('Save model.py in the workspace root after syntax and entry point checks. '
+                        'Use one source line per JSON string, retaining indentation. '
+                        'For example, the first lines can be ["import numpy as np", "", '
+                        '"def fit(task, records):", "    targets = []"]. '
+                        'Provide the full implementation and call evaluate after a successful write.'),
+        'input_schema': {'type': 'object', 'properties': {
+            'source_lines': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['source_lines']},
+    }, {
         'name': 'evaluate',
         'description': 'Fit saved model.py on acquired training records and evaluate unlabeled validation inputs in isolation. Returns the score, membership audit and a fitted artifact for Meta selection. Does not end the Task stage.',
         'input_schema': {'type': 'object', 'properties': {}, 'required': []},
-    }] + (evidence_tools('task',annotation.get('protocol')) if annotation else [])
+    }] + evidence
 
 
 def dispatch(action, context=None):

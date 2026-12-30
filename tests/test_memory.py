@@ -170,6 +170,28 @@ class MemoryTests(unittest.TestCase):
         memory.finish(dict(run_id="M-final", status="finished", trace=[]))
         self.assertFalse(memory.shared.snapshot()[1])
 
+    def test_unscored_handoff_and_idempotent_note(self):
+        memory = self.start("handoff")
+        failed = task(0, None, error="Missing model.py")
+        failed["evaluations"][0]["valid_primary_score"] = False
+        failed["artifacts"].append({"id": "T00-A2", "files": {}})
+        failed["handoff"] = {"artifact": "T00-A2"}
+        memory.observe_task(failed)
+        fields = note(0, artifact="T00-A2", action="repair")
+        saved = memory.write_round(fields, "M00")
+        self.assertEqual(memory.write_round(fields, "M00"), saved)
+        self.assertEqual(sum(event == "memory_written" for event, _ in self.events), 1)
+        latest = memory.run.read(memory.latest)
+        self.assertEqual(latest["handoff_artifact"], "T00-A2")
+        self.assertEqual(latest["result"]["artifact"], "T00-A0")
+        self.assertIsNone(latest["result"]["score"])
+        self.assertEqual(saved["next_operations"], ["plan_next"])
+        self.assertRaisesRegex(ValueError, "repair", memory.plan, plan())
+        self.assertRaisesRegex(ValueError, "Shared Task", memory.plan, dict(plan(), shared_memory_id="shared:missing"))
+        decision = memory.plan(dict(plan(), action="repair", expected="unknown"))
+        self.assertEqual(decision["round_memory_id"], saved["memory_id"])
+        self.assertEqual(decision["memory_id"], saved["memory_id"])
+
     def test_repeated_failure_and_run_only(self):
         memory = self.start("local", memory_mode="run")
         self.step(memory, 0, 100)

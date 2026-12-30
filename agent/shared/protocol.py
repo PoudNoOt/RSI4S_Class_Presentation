@@ -183,10 +183,19 @@ def dispatch(action, tool_infos):
     # Some providers spell omitted optional parameters as explicit nulls.
     arguments = {key: value for key, value in arguments.items()
                  if value is not None or key in schema.get('required', [])}
-    if set(schema.get('required', [])) - arguments.keys():
-        raise ValueError('Missing required tool parameters')
-    if arguments.keys() - schema['properties'].keys():
-        raise ValueError('Unknown tool parameters')
+    # Older Agent versions supplied IDs which the host now binds from its own records.
+    if name == 'write_run_memory':
+        arguments.pop('artifact', None)
+    if name == 'plan_next' and 'memory_id' in arguments:
+        legacy_id = arguments.pop('memory_id')
+        if isinstance(legacy_id, str) and legacy_id.startswith('shared:'):
+            arguments.setdefault('shared_memory_id', legacy_id)
+    missing = set(schema.get('required', [])) - arguments.keys()
+    if missing:
+        raise ValueError('Missing required tool parameters: ' + ', '.join(sorted(missing)))
+    unknown = arguments.keys() - schema['properties'].keys()
+    if unknown:
+        raise ValueError('Unknown tool parameters: ' + ', '.join(sorted(unknown)))
     types = {'string': str, 'integer': int, 'number': (int, float), 'array': list, 'object': dict}
     for key, value in arguments.items():
         field = schema['properties'][key]

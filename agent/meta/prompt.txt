@@ -49,7 +49,7 @@ This is a timed research race shared with the Task stages. Use the latest
 host_budget to plan your time: research_elapsed_seconds measures wall time across
 research stages, stage_elapsed_seconds measures wall time in this stage, and
 remaining_solve_seconds reports shared research time left. These values refresh
-on every model request; call get_time with no arguments to query them yourself. There are no per-stage time limits. Tool calls have no count limit. Leave time
+on every model request; call get_time with no arguments to query them yourself. Follow the stage time and call limits in host_budget. Leave time
 for successor validation and later Agents. Follow this session's submission instructions.
 Preserve budget awareness in evolved Agents.
 
@@ -61,11 +61,11 @@ useful prior scientific files; change or clear it only for an evidence-based rea
 When task_handoff.reason is annotation_request, Task has yielded specifically
 for your data decision. Inspect the request in its recorded tool call or request
 receipt, then approve, modify or reject it using the evidence and remaining
-annotation budget. A scored baseline is not required for this handoff. The
+annotation budget. This handoff requires a valid baseline. The
 workspace in task_handoff.artifact is an unscored snapshot of unfinished work;
 select it as artifact_parent when continuing that work in the next Task.
 
-If more labels are needed, actually call query_labels before handoff; telling a
+After a valid baseline exists, if more labels are needed, call query_labels before handoff; telling a
 Task to acquire labels does not authorize it. Use sample_ids_file for large ID
 sets. Preserve lazy/streaming data reads and batched host fetches in successors.
 

@@ -45,6 +45,14 @@ bash start.sh run --rounds 3 --no-publish
 
 API 密钥、组织方私有标签和共享记忆数据库由宿主管理。CPU 模式不挂载 NVIDIA 设备。GPU 模式只挂载指定设备及所需的驱动节点。若 `bwrap` 缺失或系统拒绝创建命名空间，运行会停止。可先运行 `bwrap --version`，再通过 `bash start.sh check` 验证隔离和历史样例。预检报告位于启动器输出的工作目录下 `provenance/<实验 ID>/preflight/environment.json`。如果系统拒绝创建用户命名空间，请检查服务器的 Bubblewrap 和 AppArmor 配置。
 
+## 基线与失败恢复
+
+T00 启动前，宿主按区域数量分层，用固定种子 0 将 D0 的 557 条记录划为 457 条训练、100 条验证。Task 用 `write_model` 逐行提交 Python 源码，宿主检查语法和 `fit`、`predict` 入口后写入 `model.py`。Task 调用 `evaluate` 完成训练和验证。首次有效评分后才能申请或获取新标签。
+
+T00 写模型或评测累计失败两次时，宿主在剩余预算内用 [示例 T00](example/T00.py) 走同一评测流程，并在记录中标记 `baseline_source=example_fallback`。模型回复解析错误也会计入失败。其他操作连续两次出现相同错误时提供修复提示，连续三次相同错误或单阶段累计五次错误时停止重试。
+
+每次常规 Meta 最多使用 30 次模型调用或 300 秒，先到为准。达到上限或重试失败时，宿主保留已核验的 Task 版本，补齐事实记录并给出继续验证或修复模型的策略。没有合格模型时，宿主直接记录 `no_submission`。本地推理进程退出后，后续需要推理的阶段可在预算内重启一次，并核对模型配置。
+
 ## 双记忆库
 
 | 记忆库 | 写入与读取 | 默认位置 |
@@ -86,8 +94,9 @@ python -B -X utf8 -m unittest discover -s tests -v
 
 M00.patch 保留历史原文，其中的 115.07 是修正体积前的记录。补丁供阅读，启动时不自动应用。两轮的训练数据和模型均有变化，原实验选权重时参考了验证结果。这些分数仅用于开发和复现，不能单独估计 Meta 的贡献。全程不开放独立 Test。
 
-`run` 中的划分、模型与标签选择由 Agent 重新决定。每次启动会复制当前代码到新的 Linux 工作目录。终端打印的 `Run` 路径下可查看以下文件。
+`run` 中的模型与标签选择由 Agent 决定。T00 之后，Task 可以调整内部验证集。每次启动会复制当前代码到新的 Linux 工作目录。终端打印的 `Run` 路径下可查看以下文件。
 
+- `summary.json` 的 `valid_rounds` 统计有合格评分的轮次，`autonomous_rounds` 统计正常完成且本轮 Task 和前置 Meta 均未使用兜底的轮次。`fallback_count` 统计兜底阶段数，`fallback_stages` 记录阶段、来源和原因。
 - `summary.json` 的 `task_rounds` 列出每轮有效模型。只有每轮正常结束且各有至少一个验证通过的模型、Meta 完成有效选模、运行无错误，才以 `completed` 和退出码 0 结束。即使保留了早期模型，后续轮次没有有效分数仍会报告未完成。
 - `pool_audit.json` 记录 D0 和 Q 的样本与分组交集。各次拟合前在 `sessions/T*/attempts/*/replay/membership_audit.json` 记录实际训练集和验证集的交集。重复样本、缺失标识或跨集合重叠会阻止拟合。自动复用时沿用原审核结果。审计仅覆盖主机拟合输入，无法排除研究期间基于验证反馈的调参。
 - `versions/` 记录代码修改，`sessions/` 记录各轮工具调用、模型与评分。请勿将运行目录、凭据或数据一起打包。
