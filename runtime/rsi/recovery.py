@@ -1,7 +1,41 @@
-"""Bound repeated failures and identical scientific commands within a stage."""
+"""Bound repeated failures and carry concise evidence to the next research stage."""
+import re
+
 from rsi.memory_policy import error_key
 
 MASK_ERROR = 'only integer scalar arrays can be converted to a scalar index'
+
+
+def failure_report(record):
+    """Summarize one stage using host results. Keep raw logs in the original record."""
+    failed = [e for e in record['evaluations'] if not e.get('valid_primary_score')]
+    scored = any(e.get('valid_primary_score') for e in record['evaluations'])
+    task = record['kind'] == 'task'
+    status = record['status']
+    fallback = record.get('fallback') or {}
+    needs_repair = task and (not scored or status != 'finished')
+    if not needs_repair and not failed and not fallback and status == 'finished':
+        return None
+    failure = record.get('failure') or {}
+    last = failed[-1] if failed else {}
+    operation = failure.get('operation') or ('evaluate' if failed else record['kind'])
+    message = record.get('error') or last.get('error') or fallback.get('reason')
+    if not message:
+        for event in reversed(record['trace']):
+            result = event['response']
+            if result.get('error') or result.get('returncode'):
+                operation = event['request']['op']
+                message = result.get('error') or f"Exit status {result['returncode']}"
+                break
+    if not message:
+        message = 'No valid evaluation' if task else 'No accepted successor'
+    # Prefer the exception line to the launcher traceback and paths.
+    lines = [line.strip() for line in str(message).splitlines() if line.strip()]
+    detail = next((line for line in reversed(lines) if re.match(r'\w+(?:Error|Exception):', line)), None)
+    detail = detail or (lines[0] if lines else 'No diagnostic available')
+    return dict(stage=record['run_id'], status=status, operation=operation,
+                message=detail[:320], failed_attempts=len(failed), artifact=last.get('artifact'),
+                needs_repair=needs_repair, source_record=f"records/{record['run_id']}.json")
 
 
 def repair_hint(operation, error, kind):

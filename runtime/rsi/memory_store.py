@@ -77,6 +77,9 @@ class SharedTaskMemoryBank:
                 key TEXT, version INTEGER, payload TEXT NOT NULL, PRIMARY KEY(key, version))""")
             db.execute("""CREATE TABLE IF NOT EXISTS scores (
                 source TEXT PRIMARY KEY, scope TEXT, version INTEGER, score REAL NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS failure_reports (
+                version INTEGER, stage TEXT, scope TEXT, payload TEXT NOT NULL,
+                PRIMARY KEY(version, stage))""")
         self.path.chmod(0o600)
 
     @staticmethod
@@ -106,13 +109,26 @@ class SharedTaskMemoryBank:
             experiences = self._latest(db, version)
             return version, experiences, self._best(db, version, experiences)
 
-    def publish(self, experiment, records):
+    def recent_failures(self, version, scope):
+        """Diagnostic hints are scoped to the frozen snapshot, outside score ranking."""
+        with transaction(self.path) as db:
+            rows = db.execute("""SELECT payload FROM failure_reports WHERE version <= ? AND scope = ?
+                              ORDER BY version DESC, stage DESC LIMIT 3""", (version, scope))
+            return [json.loads(row[0]) for row in rows]
+
+    def publish(self, experiment, records, *, failures=(), failure_scope=None):
         """Recheck the best scores under a write lock, including concurrent publications."""
         with transaction(self.path, write=True) as db:
             prior = db.execute("SELECT version FROM publications WHERE experiment=?", (experiment,)).fetchone()
             if prior:
                 return prior[0]
             version = db.execute("INSERT INTO publications(experiment) VALUES (?)", (experiment,)).lastrowid
+            for report in failures:
+                brief = {key: report[key] for key in ("stage", "status", "operation", "message")}
+                db.execute("INSERT INTO failure_reports VALUES (?,?,?,?)",
+                           (version, report["stage"], failure_scope, encoded(dict(brief, experiment=experiment))))
+            if not records:
+                return version
             latest = self._latest(db, version - 1)
             best = self._best(db, version - 1, latest)
             updated = {}

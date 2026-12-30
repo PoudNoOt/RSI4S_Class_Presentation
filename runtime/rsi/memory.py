@@ -88,6 +88,10 @@ class ExperimentMemory:
             self.version, self.experiences, self.best = self.shared.snapshot(pin)
         self.data_version = evaluation.evidence.manifest["public_sha256"]
         self.scorer = evaluation.source_hash
+        self.failure_scope = digest([self.data_version, self.scorer, config["model"]])
+        self.previous_failures = (self.shared.recent_failures(self.version, self.failure_scope)
+                                  if self.shared else [])
+        self.failure_reads = 0
         self.budget = {"seconds": config["budget"]["solve_seconds"],
                        "labels": evaluation.evidence.manifest["annotation_budget"],
                        "rounds": config["rounds"], "model": config["model"]}
@@ -95,6 +99,7 @@ class ExperimentMemory:
         self.last_write = None
         self.decision = None
         self.pending = None
+        self.failures = []
         self.observations = {}
         self.descriptions = {}
         self.errors = {}
@@ -114,6 +119,12 @@ class ExperimentMemory:
     def observe_task(self, task):
         """Capture the completed round before the next Meta session starts."""
         stage = task["run_id"]
+        report = task.get("failure_report")
+        if report:
+            key = (report["operation"], error_key(report["message"]))
+            report["occurrences"] = 1 + sum(
+                (item["operation"], error_key(item["message"])) == key for item in self.failures)
+            self.failures.append(report)
         artifacts = {a["id"]: a for a in task["artifacts"]}
         parent_id = task.get("artifact_parent")
         parent = self.observations.get(parent_id)
@@ -160,8 +171,11 @@ class ExperimentMemory:
                         "evaluations": len(attempts),
                         "fits": sum(not item["reused"] and (item["score"] is not None or
                                     "Scientific worker failed" in item["error"]) for item in attempts)}
+        if report:
+            self.pending["failure_report"] = report
         self.read_ids.clear()
         self.retrieved = []
+        self.failure_reads = 0
         self.last_write = None
 
     def context(self, role, stage):
@@ -170,7 +184,13 @@ class ExperimentMemory:
                 return {}
             return {"previous_round": self._read(self.latest, stage), "strategy": self.decision}
         if self.pending:
-            return {"round_to_summarize": self.pending, "shared_enabled": self.shared is not None}
+            context = {"round_to_summarize": self.pending, "shared_enabled": self.shared is not None}
+            if stage == "M00" and self.previous_failures:
+                # Leave space for related scientific evidence in a normal M00.
+                limit = MAX_READS if self.pending.get("failure_report", {}).get("needs_repair") else 1
+                context["previous_failures"] = self.previous_failures[:limit]
+                self.failure_reads = len(context["previous_failures"])
+            return context
         if self.latest:
             return {"previous_round": self._read(self.latest, stage)}
         return {}
@@ -258,7 +278,8 @@ class ExperimentMemory:
                          key=lambda r: (normalized(r["note"]["problem"]) == normalized(problem),
                                         r["result"]["model_hash"] == current["model_hash"]), reverse=True)[:MAX_READS - 1]
         local = [self._read(row["id"], writer) for row in related]
-        self.retrieved = retrieve(self.experiences.values(), problem, current, actions, labels_left, seconds_left)
+        matches = retrieve(self.experiences.values(), problem, current, actions, labels_left, seconds_left)
+        self.retrieved = matches[:MAX_READS - self.failure_reads]
         next_operations = ["plan_next"]
         if self.baseline:
             next_operations.insert(0, "query_labels")
@@ -272,18 +293,37 @@ class ExperimentMemory:
         self.last_write = (writer, original, response)
         return response
 
-    def plan(self, fields):
-        if self.pending or not self.latest:
-            raise ValueError("Call write_run_memory before plan_next")
+    def plan(self, fields, writer=None):
+        # A failed round can be handed off with just a diagnosis and a concrete
+        # fix. The host already has the factual evidence needed for the note.
         fields = dict(fields)
+        if self.pending and (not writer or not self.pending.get("failure_report", {}).get("needs_repair")):
+            raise ValueError("Call write_run_memory before plan_next")
+        if not self.pending and not self.latest:
+            raise ValueError("Call write_run_memory before plan_next")
+        recent = self.pending or self.run.read(self.latest)
+        report = recent.get("failure_report", {})
+        if report.get("needs_repair"):
+            fields.setdefault("action", "repair")
+            fields.setdefault("problem", "Repair " + report["stage"] + " " + report["operation"])
+            fields.setdefault("hypothesis", "The corrected model will pass evaluation")
+            fields.setdefault("expected", "unknown")
+            if fields["action"] != "repair" or fields["expected"] != "unknown":
+                raise ValueError("Use action=repair and expected=unknown for the failed round")
         shared_ids = {item["id"] for item in self.retrieved}
         shared_id = fields.pop("shared_memory_id", None)
         if shared_id is not None and shared_id not in shared_ids:
             raise ValueError("Use a returned Shared Task Memory Bank ID or omit shared_memory_id")
         if fields.get("memory_id") in (None, "none"):
-            fields["memory_id"] = shared_id or self.latest
-        visible = self.read_ids | shared_ids
+            fields["memory_id"] = shared_id or recent["id"]
+        visible = self.read_ids | shared_ids | {recent["id"]}
         decision = check_plan(fields, visible)
+        # Validate before consuming the pending round. A malformed repair can
+        # still be corrected by the same Meta without creating a duplicate note.
+        if self.pending:
+            self.save_fallback_note(writer, source="host_evidence")
+            self.actions = ["repair"]
+            recent = self._read(self.latest, writer)
         decision["round_memory_id"] = self.latest
         if decision["memory_id"] in shared_ids:
             decision["shared_memory_id"] = decision["memory_id"]
@@ -291,7 +331,6 @@ class ExperimentMemory:
             raise ValueError("No valid baseline. Use action=repair and address the failed evaluation first.")
         if decision["action"] not in self.actions:
             raise ValueError("Use one of the available actions declared for retrieval")
-        recent = self.run.read(self.latest)
         for experience in self.retrieved:
             if experience["action"] != recent["note"]["action"]:
                 continue
@@ -300,29 +339,31 @@ class ExperimentMemory:
                 raise ValueError("Compare conditions in condition_differences before resolving opposing outcomes")
         return decision
 
-    def save_fallback_note(self, writer):
+    def save_fallback_note(self, writer, *, source="host_fallback"):
         """Preserve host evidence without inventing a score or an Agent interpretation."""
         if self.pending:
             attempts = self.pending["attempts"]
             scored = any(item["score"] is not None for item in attempts)
-            finding = ("See the recorded validation result." if scored else
+            report = self.pending.get("failure_report", {})
+            finding = report.get("message") or ("See the recorded validation result." if scored else
                        (attempts[-1]["error"] if attempts else self.pending["task_error"])
                        or "No valid evaluation was recorded.")
-            note = dict(problem="Review the last Task outcome", action="other" if scored else "repair",
+            action = "repair" if report.get("needs_repair") or not scored else "other"
+            note = dict(problem="Review the last Task outcome", action=action,
                         change="See recorded Task artifacts and execution history.",
                         model="See recorded model.py" if any(a["model_hash"] for a in attempts) else "Unknown",
                         features="Not determined by the host", finding=finding, adoption="unknown")
             record = self._record(note)
-            record.update(note_source="host_fallback", verified_evidence=False)
+            record.update(note_source=source, verified_evidence=False)
             self._save(record, writer)
 
     def recover(self, writer, reason):
         self.save_fallback_note(writer)
         recent = self.run.read(self.latest)
-        repair = recent["result"]["score"] is None
+        repair = recent["result"]["score"] is None or recent.get("failure_report", {}).get("needs_repair")
         if repair:
-            strategy = ("Inspect the last evaluation error. Write a self-contained model.py using write_model, "
-                        "then call evaluate to establish a valid baseline before requesting labels.")
+            strategy = ("Inspect the failure report and repair its cause. Create or correct model.py with "
+                        "write_model, then call evaluate before requesting labels.")
         else:
             strategy = ("Resume the validated model. Check the recorded results and test one focused "
                         "improvement with evaluate on the same validation cohort.")
@@ -355,8 +396,12 @@ class ExperimentMemory:
                     break
         if self.pending:
             self.journal.add("memory_pending", stage=self.pending["stage"], reason="Missing Meta summary")
-        if self.shared and self.can_publish and final and final["status"] == "finished" and not self.pending:
-            self.published = self.shared.publish(self.experiment, list(self.run.archived()))
-            self.journal.add("memory_published", bank=SHARED_NAME, version=self.published)
+        publish_evidence = final and final["status"] == "finished" and not self.pending
+        if self.shared and self.can_publish and (publish_evidence or self.failures):
+            records = list(self.run.archived()) if publish_evidence else []
+            self.published = self.shared.publish(self.experiment, records, failures=self.failures,
+                                                 failure_scope=self.failure_scope)
+            self.journal.add("memory_published", bank=SHARED_NAME, version=self.published,
+                             diagnostics_only=not publish_evidence, failure_count=len(self.failures))
         write_json(self.directory / "memory.json", self.info())
         return self.info()

@@ -11,6 +11,11 @@ def step(state, context, response):
         instruction = template.replace('{repo_path}', context.get('repo_path', '<development repository>'))
         inputs = {key: context[key] for key in ('task_id', 'task', 'problem_path', 'workspace', 'agent_source_dir', 'output_dir', 'annotation', 'baseline', 'memory')
                   if key in context}
+        if context.get('repair_plan'):
+            inputs['repair_plan'] = context['repair_plan']
+            instruction += ('\nStart with the repair_plan for the failed round. Check the inherited workspace, '
+                            'apply the proposed correction and call evaluate. Report the actual result and '
+                            'any remaining blocker. If it fails again, hand the evidence to Meta promptly.')
         instruction = instruction.replace('{inputs}', json.dumps(inputs, ensure_ascii=False))
         if context.get('memory'):
             instruction += (' Read the previous round from the Run Memory Bank and the new Meta strategy '

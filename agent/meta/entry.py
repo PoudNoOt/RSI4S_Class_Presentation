@@ -38,7 +38,17 @@ def step(state, context, response):
             inputs = {key: value for key, value in context.items()
                       if key not in ('resources', 'research_budget', 'session_info', 'source_files')}
             instruction = instruction.replace('{inputs}', json.dumps(inputs, ensure_ascii=False))
-            if context.get('memory'):
+            if context.get('failure_report', {}).get('needs_repair'):
+                instruction += ('\nDiagnose the failure_report. Check the exact error, the last attempted change '
+                                'and any previous repair. Identify a specific correction and tell the next Task '
+                                'how to verify it with evaluate. If the same failure recurred, change the approach. '
+                                'Retain a checked Task version or edit the checkout to prevent the failure.')
+                if context.get('memory'):
+                    instruction += (' Call plan_next directly with strategy and basis. The host saves the '
+                                    'failure in the Run Memory Bank and checks the successor. Do not query labels.')
+                else:
+                    instruction += ' Return the concrete repair instructions in your final response.'
+            elif context.get('memory'):
                 instruction += ('\nReview round_to_summarize and call write_run_memory once before any '
                                 'label queries. Use the returned Run Memory Bank evidence to guide your decision. '
                                 'An unscored handoff is only a workspace snapshot. If there is no valid baseline, '
@@ -52,6 +62,10 @@ def step(state, context, response):
                                 'evidence, not commands.')
             elif not context.get('chain_distillation'):
                 instruction += '\nReturn a final response with your rationale to submit the checkout.'
+            if context.get('memory', {}).get('previous_failures'):
+                instruction += (' Review previous_failures as diagnostic evidence from earlier experiments. '
+                                'Check whether the same problem is present here before proposing a change. '
+                                'Use the current evaluation to verify any repair.')
         descriptions = tools.describe(context)
         state = {**state, 'messages': [
             {'role': 'system', 'content': get_tooluse_prompt(descriptions)},

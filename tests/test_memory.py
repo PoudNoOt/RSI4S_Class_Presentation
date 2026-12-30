@@ -192,6 +192,30 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(decision["round_memory_id"], saved["memory_id"])
         self.assertEqual(decision["memory_id"], saved["memory_id"])
 
+    def test_failed_experiment_shares_only_diagnostics_at_next_start(self):
+        failed = self.start("failed")
+        concurrent = self.start("concurrent")
+        record = task(0, None, error="Missing model.py")
+        record["evaluations"][0]["valid_primary_score"] = False
+        record["failure_report"] = dict(stage="T00", status="failed", operation="evaluate",
+                                        message="Missing model.py", needs_repair=True)
+        failed.observe_task(record)
+        with self.assertRaises(ValueError):
+            failed.plan({"strategy": "Create model.py"}, writer="M00")
+        self.assertIsNotNone(failed.pending)
+        failed.finish(None)
+        self.assertFalse(concurrent.previous_failures)
+        self.assertFalse(failed.shared.snapshot()[1])
+        self.assertFalse(failed.shared.snapshot()[2])
+        next_run = self.start("next")
+        next_run.observe_task(task(0, 100))
+        previous = next_run.context("meta", "M00")["previous_failures"]
+        self.assertEqual(previous[0]["message"], "Missing model.py")
+        self.assertNotIn("previous_failures", next_run.context("meta", "M01"))
+        self.assertFalse(self.start("pinned", memory_snapshot=0).previous_failures)
+        self.assertFalse(self.start("other_model", model="Qwen/Qwen3-8B").previous_failures)
+        self.assertFalse(self.start("local", memory_mode="run").previous_failures)
+
     def test_repeated_failure_and_run_only(self):
         memory = self.start("local", memory_mode="run")
         self.step(memory, 0, 100)

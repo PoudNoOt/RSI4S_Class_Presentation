@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 
 MAX_ROUNDS = 40
+TASK_STAGE_SECONDS = 600
+TASK_STAGE_CALLS = 40
 META_STAGE_SECONDS = 300
 META_STAGE_CALLS = 30
 STAGE_POLICY = 'shared_research_budget_v1'
@@ -19,7 +21,8 @@ TASK_TIMING = (
     'reports the shared research time left. research_elapsed_seconds and stage_elapsed_seconds '
     'report elapsed wall time across research and in the current stage. '
     'The host refreshes these values on every model request; get_time queries the same clock. '
-    'Task uses the shared clock with no separate time limit or closing reserve. '
+    f'Each Task has at most {TASK_STAGE_SECONDS} seconds and {TASK_STAGE_CALLS} model calls. '
+    'Check stage_remaining_seconds and session_calls_left before attempting repairs. '
     'Choose when to hand off within that shared budget; handoff never resets it. '
     'evaluate returns feedback without handing off. A final response ends this Task stage. '
     'A successfully recorded request_labels also ends this Task and hands off to Meta to decide '
@@ -117,6 +120,7 @@ def research_budget(config):
     result = {'shared_by_all_task_and_meta_stages': True,
             'stage_policy': STAGE_POLICY,
             'per_stage_time_limits': True,
+            'task_stage_seconds': TASK_STAGE_SECONDS, 'task_stage_calls': TASK_STAGE_CALLS,
             'meta_stage_seconds': META_STAGE_SECONDS, 'meta_stage_calls': META_STAGE_CALLS,
             'description': f'All stages share one {seconds / 3600:g}-hour ({seconds}-second) {clock} research race.',
             'solve_seconds': config['budget']['solve_seconds'],

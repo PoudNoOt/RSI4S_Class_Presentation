@@ -128,6 +128,8 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
     termination_requested = False
     runs = []
     fallbacks = {}
+    failure_records = []
+    repair_plan = None
     infrastructure_failures = []
     consecutive_meta_failures = 0
     m0 = t0 = meta = task = session = context = memory = None
@@ -192,10 +194,19 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
             if config['mode'] == 'fixed' and meta != m0:
                 raise RuntimeError('Fixed Meta invariant violated')
             store.version(m0)
-            task_run = session.run('task', task, meta, f'T{index:02d}', context,
+            task_context_for_round = {**context, 'repair_plan': repair_plan} if repair_plan else context
+            task_run = session.run('task', task, meta, f'T{index:02d}', task_context_for_round,
                                     config.get('task_calls'), artifact_parent,
                                     session_info=session_context(config, 'task', index))
             runs.append(task_run)
+            if task_run.get('failure_report'):
+                failure_records.append(task_run['failure_report'])
+            if repair_plan:
+                repair_plan['next_task'] = task_run['run_id']
+                repair_plan['verified'] = (task_run['status'] == 'finished' and not task_run.get('fallback')
+                                           and any(e.get('valid_primary_score') for e in task_run['evaluations']))
+                journal.add('repair_result', **repair_plan)
+                repair_plan = None
             if task_run.get('fallback'):
                 fallbacks[task_run['run_id']] = task_run['fallback']
             if memory:
@@ -219,50 +230,45 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                             'next_task_call_allocation': config.get('task_calls')}
             if data_handoff:
                 meta_context['task_handoff'] = task_run['handoff']
+            if task_run.get('failure_report'):
+                meta_context['failure_report'] = task_run['failure_report']
             meta_run = session.run('meta', meta, meta, f'M{index:02d}', meta_context,
                                   config.get('meta_calls'), allow_meta=allow_meta,
                                   session_info=session_context(config, 'meta', index,
                                                                data_request_handoff=data_handoff))
             if meta_run.get('fallback'):
                 fallbacks[meta_run['run_id']] = meta_run['fallback']
+            if meta_run.get('failure_report'):
+                failure_records.append(meta_run['failure_report'])
             if meta_run['status'] == 'budget_exhausted':
                 raise BudgetExceeded(meta_run['error'] or 'Shared Meta budget exhausted')
             submitted = meta_run['submitted']
+            report = task_run.get('failure_report') or {}
+            if report.get('needs_repair') and 'task' in submitted:
+                decision = memory.decision if memory else None
+                repair_plan = dict(stage=task_run['run_id'], meta=meta_run['run_id'],
+                                   source='host_fallback' if meta_run.get('fallback') else 'meta',
+                                   error=report['message'],
+                                   strategy=(decision or {}).get('strategy', meta_run.get('summary')))
+                report['repair'] = repair_plan
+                journal.add('repair_planned', **repair_plan)
             failure = meta_run.get('failure') or {}
-            api_outage = meta_run['status'] == 'api_error' and failure.get('retryable') is True
-            # A crashed Meta Agent step publishes nothing, like an API outage:
-            # the existing Task continues, bounded by the same recovery limit.
-            agent_crash = meta_run['status'] == 'failed' and failure.get('category') == 'agent_process'
-            recoverable = api_outage or agent_crash
+            # Keep the provider outage limit even when the host supplied a successor.
+            api_outage = failure.get('category') == 'infrastructure' and failure.get('retryable') is True
             if failure.get('category') == 'infrastructure':
-                infrastructure_failures.append(dict(run_id=meta_run['run_id'], error=meta_run['error'], **failure))
-            consecutive_meta_failures = consecutive_meta_failures + 1 if recoverable and 'task' not in submitted else 0
+                reason = meta_run['error'] or (meta_run.get('fallback') or {}).get('reason')
+                infrastructure_failures.append(dict(run_id=meta_run['run_id'], error=reason, **failure))
+            consecutive_meta_failures = consecutive_meta_failures + 1 if api_outage else 0
             if consecutive_meta_failures >= config['meta_recovery_limit']:
-                if api_outage:
-                    raise RuntimeError(f'Infrastructure failure: {consecutive_meta_failures} consecutive Meta API failures')
-                raise RuntimeError(f'{consecutive_meta_failures} consecutive Meta failures without a Task successor; '
-                                   'last: ' + str(meta_run['error']))
+                raise RuntimeError(f'Infrastructure failure: {consecutive_meta_failures} consecutive Meta API failures')
             if 'task' not in submitted:
-                if meta_run['status'] != 'stage_deadline' and not recoverable:
-                    raise RuntimeError('Meta did not submit the required Task successor: ' + str(meta_run['error'] or meta_run['status']))
-                # No valid update is invented after a deadline or API outage.
-                # Continue the existing Agent and ledger; record
-                # this as retention, never as a new Agent version.
-                if config.get('reuse_artifacts') and task_run['artifacts']:
-                    artifact_parent = next((a['id'] for a in reversed(task_run['artifacts']) if a['files']), None)
+                raise RuntimeError('Meta did not submit the required Task successor: ' + str(meta_run['error'] or meta_run['status']))
+            task, artifact_parent = submitted['task']['version'], submitted['task']['artifact_parent']
+            if submitted['task'].get('decision') == 'retain':
                 journal.add('task_retained', version=task, after_run=meta_run['run_id'],
-                            reason=('Recoverable Meta API failure' if api_outage else
-                                    'Meta Agent process failed without a successor' if agent_crash else
-                                    'Meta stage deadline without a valid successor'),
-                            retention_kind=('api_failure' if api_outage else
-                                            'agent_process_failure' if agent_crash else 'stage_deadline'),
-                            consecutive_meta_failures=consecutive_meta_failures, artifact_parent=artifact_parent)
-            else:
-                task, artifact_parent = submitted['task']['version'], submitted['task']['artifact_parent']
-                if submitted['task'].get('decision') == 'retain':
-                    journal.add('task_retained', version=task, after_run=meta_run['run_id'],
-                                reason=submitted['task'].get('reason', ''),
-                                retention_kind='agent_decision', artifact_parent=artifact_parent)
+                            reason=submitted['task'].get('reason', ''),
+                            retention_kind=submitted['task'].get('source', 'agent_decision'),
+                            artifact_parent=artifact_parent)
             if allow_meta:
                 parent = meta
                 meta = submitted.get('meta', {}).get('version', parent)
@@ -370,6 +376,8 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                                               if hasattr(evaluation, 'infrastructure_time') else None,
                        'release': frozen['identity'], 'restart_policy': 'Refuse existing directory. A retry must continue the same live process and cumulative ledger; no implicit reset.'}
             summary['benchmark_protocol'] = 'naturebench-active'
+            summary['failure_records'] = failure_records
+            summary['recovered_rounds'] = sum(r.get('repair', {}).get('verified', False) for r in failure_records)
             summary.update(summarize_rounds(runs, config['rounds'], eligible, summary['meta_selection'], fallbacks))
             if status == 'completed' and not (summary['all_rounds_valid'] and summary['selection_valid']):
                 summary['status'] = 'incomplete'

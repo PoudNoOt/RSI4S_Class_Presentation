@@ -18,10 +18,11 @@ from rsi.host_io import HostIODeadline, run_io
 from rsi.history import OPS as META_HISTORY, publish as publish_history
 from rsi.evaluation import valid_score
 from rsi.local_qwen import LocalQwenMemoryError
-from rsi.recovery import StageFailures
+from rsi.recovery import StageFailures, failure_report
 from rsi.development import Development, bash, reusable_parent
 from rsi.sandbox import Sandbox, assert_plain_tree
-from rsi.schedule import META_STAGE_CALLS, META_STAGE_SECONDS, stage_timing, research_budget, meta_selection_seconds
+from rsi.schedule import (META_STAGE_CALLS, META_STAGE_SECONDS, TASK_STAGE_CALLS, TASK_STAGE_SECONDS,
+                          stage_timing, research_budget, meta_selection_seconds)
 from rsi.store import hashes, read_text, safe_path, seal
 from benchmarks.evidence import TASK_OPS as TASK_EVIDENCE_OPS, META_OPS as META_EVIDENCE_OPS, OPS as ALL_EVIDENCE_OPS
 
@@ -219,8 +220,8 @@ class Session:
         return max(0, min(seconds, deadline-time.monotonic())) if deadline is not None else seconds
 
     def evaluation_remaining(self):
-        """Research evaluation uses the same remaining budget as Agent actions."""
-        return self.evaluation.remaining()
+        """A Task's scoring and its closing evaluation share the stage deadline."""
+        return self.remaining()
 
     def deadline_status(self):
         if not self.post_research and self.evaluation.remaining() <= 0:
@@ -339,9 +340,10 @@ class Session:
         # into a new session clock or subtract a per-stage closing reserve.
         limit = (meta_selection_seconds(self.config) if selection_only else
                  self.config.get('chain_distillation_seconds', DISTILLATION_SECONDS) if distillation else None)
-        if kind == 'meta' and not (selection_only or distillation):
-            limit = META_STAGE_SECONDS
-            max_calls = min(max_calls, META_STAGE_CALLS) if max_calls is not None else META_STAGE_CALLS
+        if not (selection_only or distillation):
+            limit, calls = ((TASK_STAGE_SECONDS, TASK_STAGE_CALLS) if kind == 'task'
+                            else (META_STAGE_SECONDS, META_STAGE_CALLS))
+            max_calls = min(max_calls, calls) if max_calls is not None else calls
         self.selection_only = selection_only
         self.distillation = distillation
         self.stage_deadline = time.monotonic()+limit if limit is not None else None
@@ -461,7 +463,7 @@ class Session:
             # A deadline may expire before the Meta checkout was created.
             parent = reusable_parent(self.store.records()) if self.config.get('reuse_artifacts') else None
             if parent:
-                self.store.artifact(parent, deadline=time.monotonic()+self.evaluation_remaining())
+                self.store.artifact(parent, deadline=time.monotonic()+self.evaluation.remaining())
             submitted['task'] = dict(version=context['current_task'], artifact_parent=parent,
                                      decision='retain', reason=reason, source='host_fallback')
             return self.memory.recover(run_id, reason) if self.memory else None
@@ -656,10 +658,15 @@ class Session:
                 elif op not in allowed:
                     response = {'error': f'Capability denied for {kind}: {op}'}
                 elif (kind == 'meta' and self.memory and self.memory.pending and not self.post_research
-                      and op in ('query_labels', 'submit_candidate', 'plan_next')):
+                      and op in ('query_labels', 'submit_candidate', 'plan_next')
+                      and not (op == 'plan_next' and context.get('failure_report', {}).get('needs_repair'))):
                     response = {'error': 'Call write_run_memory before applying a new strategy.'}
                 elif op == 'select_validation' and run_id == 'T00':
                     response = {'error': 'T00 validation is already registered. Keep the baseline cohort and call evaluate.'}
+                elif ((op == 'query_labels' and context.get('failure_report', {}).get('needs_repair'))
+                      or (op == 'request_labels' and context.get('repair_plan')
+                          and not any(e.get('valid_primary_score') for e in evaluations))):
+                    response = {'error': 'Repair the failed Task and obtain a valid evaluation before acquiring labels.'}
                 elif op in ('request_labels', 'query_labels') and not self.has_baseline:
                     response = {'error': 'A valid baseline is required before requesting or acquiring labels. '
                                          'Repair the model and obtain a valid evaluation first.'}
@@ -733,7 +740,7 @@ class Session:
                         if op == 'write_run_memory':
                             response = self.memory.write_round({k: v for k, v in request.items() if k != 'op'}, run_id)
                         elif op == 'plan_next':
-                            proposed = self.memory.plan({k: v for k, v in request.items() if k != 'op'})
+                            proposed = self.memory.plan({k: v for k, v in request.items() if k != 'op'}, writer=run_id)
                             publish_successors(proposed['strategy'])
                             plan = proposed
                             summary = plan['strategy']
@@ -949,11 +956,14 @@ class Session:
                     status, error = 'failed', f'Deadline handoff validation failed: {type(exc).__name__}: {exc}'
                     failure = dict(category='handoff_validation', scope='stage')
                     self.journal.add('chain_deadline_handoff_failed', run_id=run_id, error=error)
-            elif kind == 'meta' and not self.post_research and status in ('retry_limit', 'call_allocation', 'stage_deadline'):
+            elif kind == 'meta' and not self.post_research and self.evaluation.remaining() > 0 and (
+                    status in ('retry_limit', 'call_allocation', 'stage_deadline')
+                    or (status == 'api_error' and failure['retryable'])
+                    or (status == 'failed' and (failure or {}).get('category') == 'agent_process')):
                 reason = error or 'Meta model-call limit reached'
                 try:
                     plan = recover_meta(reason)
-                    fallback = dict(source='host_fallback', reason=reason)
+                    fallback = dict(source='host_fallback', reason=reason, original_status=status)
                     summary = plan['strategy'] if plan else 'Retain the last checked Task and continue the research.'
                     status, error = 'finished', None
                     self.journal.add('meta_fallback', run_id=run_id, reason=reason, submitted=submitted)
@@ -1030,6 +1040,11 @@ class Session:
                       'session_info': self.session_info,
                       'tool_calls': self.tool_calls, 'max_tool_calls': None,
                       'api_calls': calls, 'wall_seconds': time.monotonic() - begin}
+            if not self.post_research:
+                report = failure_report(record)
+                if report:
+                    record['failure_report'] = report
+                    self.journal.add('failure_recorded', **report)
             self.store.save_record(record)
             write_json(base / 'result.json', record)
             if self.memory and kind == 'meta' and not self.post_research:

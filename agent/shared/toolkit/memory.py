@@ -35,6 +35,15 @@ def tools(context):
         "shared_memory_id": _text("Optional. Use only an ID from the returned Shared Task Memory Bank matches."),
         "condition_differences": _text("Compare starting conditions and explain any conflicting evidence"),
     }
+    if context.get("failure_report", {}).get("needs_repair"):
+        return [{"name": "plan_next",
+                 "description": ("Repair the failed Task. The host records the failure and links the round "
+                                 "automatically. Give the next Task one concrete change and a way to verify it "
+                                 "with evaluate. Explain the observed error in basis."),
+                 "input_schema": {"type": "object", "properties": {
+                     "strategy": strategy["strategy"], "basis": strategy["basis"],
+                     "action": {"type": "string", "enum": ["repair"]}},
+                     "required": ["strategy", "basis"]}}]
     return [
         {"name": "write_run_memory",
          "description": ("Summarize the completed Task in the Run Memory Bank before planning. "

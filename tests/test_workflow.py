@@ -293,7 +293,7 @@ class WorkflowTests(unittest.TestCase):
             empty, _ = results.publish(2, dict(request, offset=10), dict(records=[], next_offset=10))
             self.assertEqual((empty["records"], empty["record_count"], empty["next_offset"]), ([], 0, 10))
 
-    def run_fixture(self, rounds, model=Model, evaluation=Evaluation):
+    def run_fixture(self, rounds, model=Model, evaluation=Evaluation, **options):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             root = Path(temp)
             directory = root / "fixture"
@@ -301,6 +301,7 @@ class WorkflowTests(unittest.TestCase):
                           memory_root=str(root / "memory"), budget=dict(solve_seconds=36000, wall_seconds=36000,
                           api_calls=None, api_tokens=None), sandbox_resources={}, naturebench_active=True)
             config.update(rounds=rounds, reuse_artifacts=True)
+            config.update(options)
             stack.enter_context(patch.object(harness, "create_evaluation", return_value=evaluation(directory)))
             stack.enter_context(patch.object(harness, "infrastructure", return_value={}))
             stack.enter_context(patch.object(runtime, "run_io", io))
@@ -320,6 +321,68 @@ class WorkflowTests(unittest.TestCase):
                        for p in (directory / "memory_records").glob("T*.json")}
             events = [json.loads(line) for line in (directory / "events.jsonl").read_text(encoding="utf-8").splitlines()]
             return result, records, events
+
+    def test_failed_round_repair_and_continuation(self):
+        class BrokenFit(Evaluation):
+            def evaluate(self, directory, timeout):
+                if directory.parents[1].name == "T01":
+                    raise TypeError(MASK_ERROR)
+                return super().evaluate(directory, timeout)
+
+        class Repair(Model):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                text = "\n".join(m["content"] for m in messages)
+                if stage == "M01":
+                    self.budget.calls += 1
+                    assert MASK_ERROR in text and "failure_report" in text
+                    return json.dumps({"tool_name": "plan_next", "tool_input": {
+                        "strategy": "Convert ys to a NumPy array and evaluate", "basis": "List indexed by a mask"}})
+                if stage == "T02":
+                    self.budget.calls += 1
+                    assert "Convert ys to a NumPy array" in text and "run:fixture:T01" in text
+                    return json.dumps({"response": "Check inherited baseline"})
+                return super().complete(messages, kind, identity, remaining, **kwargs)
+
+        result, records, events = self.run_fixture(3, Repair, BrokenFit)
+        self.assertEqual(result["research_status"], "completed", result.get("error"))
+        self.assertEqual(result["incomplete_rounds"], ["T01"])
+        self.assertEqual(result["recovered_rounds"], 1)
+        self.assertEqual(result["valid_rounds"], 2)
+        self.assertIsNone(records["T01"]["result"]["score"])
+        self.assertEqual(records["T01"]["note_source"], "host_evidence")
+        self.assertEqual(records["T02"]["decision"]["action"], "repair")
+        self.assertEqual(records["T02"]["start"]["artifact"], "T00-A0")
+        self.assertEqual(result["failure_records"][0]["repair"]["source"], "meta")
+        self.assertEqual(sum(e["event"] == "repair_result" for e in events), 1)
+
+    def test_task_limit_and_meta_crash_preserve_repair(self):
+        class Loop(Model):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if stage == "T01":
+                    self.budget.calls += 1
+                    return json.dumps({"tool_name": "get_time", "tool_input": {}})
+                if stage == "T02":
+                    self.budget.calls += 1
+                    assert "repair_plan" in messages[1]["content"]
+                    return json.dumps({"response": "Check inherited model"})
+                return super().complete(messages, kind, identity, remaining, **kwargs)
+
+        step = agent_step
+
+        def crash(agent, state, context, response):
+            if context.get("session_info", {}).get("run_id") == "M01":
+                raise runtime.AgentProcessFailed("Meta process failed")
+            return step(agent, state, context, response)
+
+        with patch.object(sys.modules[__name__], "agent_step", crash):
+            result, records, events = self.run_fixture(3, Loop)
+        self.assertEqual(result["attempted_task_runs"], 3)
+        self.assertEqual(result["incomplete_rounds"], ["T01"])
+        self.assertEqual(records["T02"]["decision"]["source"], "host_fallback")
+        self.assertEqual(records["T02"]["decision"]["action"], "repair")
+        self.assertEqual(sum(e.get("run_id") == "T01" and e["event"] == "agent_llm" for e in events), 40)
 
     def test_full_schedule(self):
         result, records, events = self.run_fixture(40)
