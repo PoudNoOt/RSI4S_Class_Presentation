@@ -14,7 +14,8 @@ import time
 
 from rsi.common import encoded, write_json
 from rsi.context_policy import AGENT_TRANSPORT_BYTES, validate_policy
-from rsi.history_view import FACT_BYTES, PAGE_BYTES, evaluation_view, json_bytes, object_view, text_page, text_prefix
+from rsi.history_view import (FACT_BYTES, PAGE_BYTES, evaluation_view, fetch_data_view, json_bytes,
+                              object_view, text_page, text_prefix)
 from rsi.research_rules import RESEARCH_RULES
 
 
@@ -378,6 +379,11 @@ class ToolResults:
         display = dict(raw) if isinstance(raw, dict) else {'result': raw}
         op = request['op']
         display_changes = []
+        display_limit = self.policy['tool_display_bytes']
+        if op == 'fetch_data' and 'records' in display:
+            display = fetch_data_view(raw, request, display_limit)
+            if display.get('display_truncated'):
+                display_changes.append('fetch_data_preview')
         if op in ('bash', 'python', 'editor') and isinstance(display.get('stdout'), str):
             text = stdout.read_bytes().decode(errors='replace') if stdout else display['stdout']
             failed = bool(display.get('returncode') or display.get('reason'))
@@ -392,7 +398,6 @@ class ToolResults:
                        else clean_log(text))
             if cleaned != text:
                 display_changes.append('terminal_noise_or_identical_warning_lines')
-            display_limit = self.policy['tool_display_bytes']
             rendered, clipped = preview(cleaned, self.policy['stdout_preview_chars'],
                                         None if display_limit is None else max(1, display_limit - 2048))
             display['stdout'] = rendered
@@ -408,7 +413,6 @@ class ToolResults:
         display['_tool_result'] = {'call_id': call_id, 'read_tool': 'read_tool_result'}
         if display_changes:
             display['_tool_result']['display_changes'] = display_changes
-        display_limit = self.policy['tool_display_bytes']
         if display_limit is not None and json_bytes(display) > display_limit:
             # The exact response above is immutable. Only its prompt-facing view
             # changes, with an explicit readback capability and no fake scores.

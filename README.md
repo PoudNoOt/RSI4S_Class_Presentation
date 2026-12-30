@@ -27,7 +27,9 @@ bash start.sh run --rounds 3 --no-publish
 
 `run` 先用示例 T00 检查环境，再启动独立实验，使用本地 Qwen3-8B BF16。显式指定 `--model deepseek-flash` 时才会提示输入 API Key 并产生 API 费用。默认研究预算按每轮 900 秒计算，**40 轮共用 36,000 秒（10 小时）**。用 `--seconds` 指定整场研究的总预算，`--rounds` 可设为 1–40。预算耗尽或运行失败时可能提前结束，实际轮数以 `summary.json` 为准。安装、启动检查和最终只读选模另计。最终选模没有独立硬时限。
 
-本地推理使用 `/data1/users/sxp/sxp/modal/Qwen3-8B` 和 `/data1/users/sxp/.conda/envs/modal/bin/python`。Task 和 Meta 共用一个进程，每次独立传入消息。默认自动选择空闲 GPU，也可用 `--llm-gpu 1` 指定。模型加载需要至少 21 GiB 可用显存，关闭思考模式，按贪心解码，每次最多输出 4096 个 token，输入和输出共用 32768 个 token 的上下文。
+本地推理使用 `/data1/users/sxp/sxp/modal/Qwen3-8B` 和 `/data1/users/sxp/.conda/envs/modal/bin/python`。Task 和 Meta 共用一个进程，每次独立传入消息。默认自动选择空闲 GPU，也可用 `--llm-gpu 1` 指定。启动时检查至少 21 GiB 可用显存，运行时显存占用随上下文长度增加。
+
+加载 Qwen3-8B 时启用两倍 YaRN，输入和输出共用 **65,536 个 token**。关闭思考模式，按贪心解码。每次最多输出 4,096 个 token，输入超过 61,440 个 token 时，输出上限缩减为剩余的上下文空间。实际配置记录在本次运行的 `calls/model_limits.json`。
 
 科学模型评测默认使用 CPU。如果需要单独使用 NVIDIA 卡进行评测，先为 Python 3.12 环境安装[依赖](runtime/requirements.txt)与 CUDA 版 PyTorch，确保 `nvidia-smi` 可用，再运行 `MAT05_PYTHON=/opt/your-env/bin/python bash start.sh run --gpu 0`。示例的树模型仍使用 CPU。
 

@@ -6,7 +6,13 @@ def tools(role, protocol=None):
     shared = [
         {'name':'annotation_status','description':'Read current shared annotation budget and dataset/validation membership. No labels are charged.',
          'input_schema':{'type':'object','properties':{},'required':[]}},
-        {'name':'fetch_data','description':'Read a JSON page of permitted records from samples.sqlite. Only acquired labels are returned. Use offset and limit (1..4096), pages=1.',
+        {'name':'fetch_data',
+         'description':'Preview up to ten permitted samples. Each shows label_available and, for acquired '
+                       'spectra, label_array_lengths. Inputs are included when space permits. '
+                       'record_count and next_offset refer to the full page. '
+                       'Use offset and limit (1..4096), pages=1. For bulk analysis, read '
+                       'problem_path/data/samples.sqlite in code. For exact page data, use read_tool_result '
+                       'with the call_id.',
          'input_schema':{'type':'object','properties':{**ids,
              'split':{'type':'string','enum':['train','val','pool','labeled','D0','Q','V','all']},
              'offset':{'type':'integer'},'limit':{'type':'integer'},'pages':{'type':'integer'}},'required':[]}},

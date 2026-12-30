@@ -32,8 +32,12 @@ in input order. Training records contain sample_id, instance, group_id, inputs,
 label; prediction records omit label. IDs are alignment keys, not features.
 Choose your own internal CV design. Do not read external files or network data.
 
-The public data file is `problem/data/samples.sqlite`. Use `fetch_data` for pages
-of JSON records. Respect the assigned CPU affinity and thread budget.
+Use `problem/data/samples.sqlite` for bulk analysis. `fetch_data` previews up to ten
+records per page within 16 KiB or the configured tool display limit if smaller.
+The preview shows acquired label array lengths and includes `inputs` when space permits.
+`record_count` and `next_offset` describe the full page.
+Use `read_tool_result` with the call ID for exact records. Respect the assigned
+CPU affinity and thread budget.
 Use `cuda:0` only if a GPU is assigned and CUDA is available.
 Validation returns native metrics for the available development cohorts;
 aggregate fields use a fixed unit scale, not any published value, and must not be

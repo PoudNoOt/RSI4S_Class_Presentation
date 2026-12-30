@@ -13,6 +13,8 @@ from unittest.mock import patch
 from test_memory import note, plan, task
 from rsi import harness, runtime
 from rsi.common import digest
+from rsi.context import ToolResults
+from rsi.history_view import json_bytes
 from rsi.store import hashes
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -117,6 +119,46 @@ class Model:
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_fetch_data_spectrum_preview_and_exact_readback(self):
+        label = {"wavelength_spectrum_x": list(range(600)), "wavelength_spectrum_y": [1.25] * 600}
+        records = [dict(sample_id=str(i), split="D0", role="train", acquired=1,
+                        inputs={"input": {"constraints": [{"radius": 20}]}, "description": "x" * 1800},
+                        label=label)
+                   for i in range(256)]
+        page = dict(records=records, next_offset=263)
+        request = dict(op="fetch_data", split="D0", offset=7)
+        with tempfile.TemporaryDirectory() as temp:
+            results = ToolResults(temp, "T00")
+            display, metrics = results.publish(2, request, page)
+            self.assertEqual((display["offset"], display["record_count"], display["next_offset"]), (7, 256, 263))
+            self.assertEqual([row["sample_id"] for row in display["records"]], [str(i) for i in range(10)])
+            sample = display["records"][0]
+            self.assertEqual(sample["inputs"], records[0]["inputs"])
+            self.assertEqual(sample["label_array_lengths"], dict.fromkeys(label, 600))
+            self.assertNotIn("label", sample)
+            self.assertNotIn("preview_json", display)
+            self.assertGreater(json_bytes(display), 4 * 1024)
+            self.assertLessEqual(json_bytes(display), 16 * 1024)
+            self.assertIn("fetch_data_preview", metrics["display_changes"])
+            call_id = display["_tool_result"]["call_id"]
+            self.assertEqual(json.loads(Path(metrics["raw_record"]).read_text(encoding="utf-8"))["response"], page)
+            self.assertIn("1.25", results.read({"call_id": call_id})["text"])
+
+    def test_fetch_data_unlabeled_and_empty_pages(self):
+        with tempfile.TemporaryDirectory() as temp:
+            results = ToolResults(temp, "M00", policy={"tool_display_bytes": 1024})
+            request = dict(op="fetch_data", split="Q", offset=8)
+            row = dict(sample_id="q8", split="Q", acquired=0, inputs={"large": "x" * 500}, label=None)
+            rows = [row, dict(row, sample_id="q9")]
+            display, _ = results.publish(1, request, dict(records=rows, next_offset=10))
+            self.assertLessEqual(json_bytes(display), 1024)
+            self.assertEqual([item["sample_id"] for item in display["records"]], ["q8", "q9"])
+            for item in display["records"]:
+                self.assertFalse(item["label_available"])
+                self.assertNotIn("label_array_lengths", item)
+            empty, _ = results.publish(2, dict(request, offset=10), dict(records=[], next_offset=10))
+            self.assertEqual((empty["records"], empty["record_count"], empty["next_offset"]), ([], 0, 10))
+
     def test_full_schedule(self):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             root = Path(temp)

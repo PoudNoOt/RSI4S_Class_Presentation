@@ -4,6 +4,7 @@ from rsi.common import encoded
 DISPLAY_BYTES = 32768
 PAGE_BYTES = 24576
 FACT_BYTES = 8192
+FETCH_DATA_PREVIEW_BYTES = 16 * 1024
 
 
 def json_bytes(value):
@@ -50,6 +51,39 @@ def object_view(value, budget, depth=2):
             if json_bytes({**result, key: item}) <= budget:
                 result[key] = item
     return ([] if isinstance(value, list) else result), True
+
+
+def fetch_data_view(page, request, display_limit):
+    """Preview a page without copying spectral arrays into the conversation."""
+    records = page['records']
+    offset = request.get('offset', 0)
+    view = dict(split=request.get('split', 'train'), offset=offset, record_count=len(records),
+                next_offset=page['next_offset'], records=[])
+    if not records:
+        return view
+    view.update(display_truncated=True,
+                readback='Use read_tool_result(call_id) for the full page. Advance offset by len(records) for more previews.')
+    # Leave room for the tool ID and display metadata added by ToolResults.
+    budget = min(FETCH_DATA_PREVIEW_BYTES, display_limit or FETCH_DATA_PREVIEW_BYTES) - 160
+    for row in records[:10]:
+        sample = {key: row[key] for key in ('sample_id', 'instance', 'group_id', 'split', 'role', 'acquired')
+                  if key in row}
+        label = row.get('label')
+        sample['label_available'] = label is not None
+        if isinstance(label, dict):
+            sample['label_array_lengths'] = {key: len(values) for key, values in label.items()
+                                             if isinstance(values, list)}
+        view['records'].append(sample)
+        if json_bytes(view) > budget:
+            view['records'].pop()
+            break
+    # Keep sample IDs and label availability ahead of potentially large structures.
+    for sample, row in zip(view['records'], records):
+        if 'inputs' in row:
+            sample['inputs'] = row['inputs']
+            if json_bytes(view) > budget:
+                del sample['inputs']
+    return view
 
 
 def evaluation_view(evaluation):

@@ -122,7 +122,7 @@ Current task, evidence and history context:
 
 During research, use the supplied problem_path for public data and history_path
 for complete trajectories. annotation_status reports current per-instance roles
-and the shared balance; fetch_data returns legal Q identifiers and acquired labels.
+and the shared balance. fetch_data previews up to ten sample IDs and label shapes.
 The public SQLite file is problem_path/data/samples.sqlite. Use its absolute path.
 For query_labels, sample_ids_file is relative to the workspace. If you save a file
 in repo/ under that workspace, use repo/filename. Exclude validation groups from
