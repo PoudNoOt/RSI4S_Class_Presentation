@@ -34,14 +34,13 @@ TASK_TIMING = (
 ) + ' ' + ROUND_LIMIT_GUIDANCE
 TASK0_TIMING = (
     'This is Task0 (T00), the first Task stage of an iterative scientific research process. '
-    'T00 starts from the original task input without a preceding Meta plan. '
+    'T00 starts with an editable demo model.py and its initial evaluation, without a preceding Meta plan. '
     'This is a time-limited scientific research task. Task0 should hand off quickly so Meta0 and successor Tasks '
     'can begin improving the Agent and workflow. Use get_time() with no arguments to check '
     'elapsed research time, time spent in this stage and remaining shared time; use these facts '
     'to keep T00 brief and leave room for subsequent evolution. '
-    'Use write_model to create model.py in the workspace root with fit(task, records) and '
-    'predict(model, records). Keep the registered validation cohort and call evaluate '
-    'to train and score the first baseline. '
+    'Read baseline.initial_evaluation. Keep the registered validation cohort. '
+    'You may edit or replace model.py using write_model or bash. Call evaluate after changing the code. '
     'Once you have a runnable baseline with a valid evaluation, save the code, results and '
     'concise notes, then promptly return a final response to hand off to Meta0 (M00). '
     'If a valid evaluation is blocked, '

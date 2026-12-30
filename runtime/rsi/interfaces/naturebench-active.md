@@ -23,7 +23,8 @@ Read current sample roles after declarations or queries. The host evaluation use
 acquired role='train' members for fitting and acquired role='val' members for
 validation. Label local evaluations with their actual membership.
 
-Use write_model with one string per source line to save a self-contained
+T00 starts with a scored, editable copy of the demo regression program.
+Use write_model with one string per source line or edit the workspace directly to save a self-contained
 `model.py` defining `fit(task, records)` and
 `predict(model, records)`. The host `evaluate` operation fits it on ALL acquired
 training-role records in an isolated worker with the configured device, saves the returned pickleable

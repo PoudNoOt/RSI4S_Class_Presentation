@@ -49,7 +49,9 @@ API 密钥、组织方私有标签和共享记忆数据库由宿主管理。CPU 
 
 ## 基线与失败恢复
 
-T00 启动前，宿主按区域数量分层，用固定种子 0 将 D0 的 557 条记录划为 457 条训练、100 条验证。Task 用 `write_model` 逐行提交 Python 源码，宿主检查语法和 `fit`、`predict` 入口后写入 `model.py`。Task 调用 `evaluate` 完成训练和验证。首次有效评分后才能申请或获取新标签。
+正式实验的 T00 启动时，宿主按区域数量分层，用固定种子 0 将 D0 的 557 条记录划为 457 条训练、100 条验证。宿主把 [Demo 回归模型](example/T00.py) 写入本轮工作区的 `model.py`，在首次调用大模型前完成正式训练和验证。初始快照为 `T00-A0`，来源标记为 `baseline_source=example_initial`。Task 从 `baseline.initial_evaluation` 读取本次评分或错误。
+
+Task 可以直接编辑工作区，也可用 `write_model` 提交完整 Python 源码。它可以重写特征提取、训练逻辑、回归器和预测函数，修改后调用 `evaluate` 验证。每次评测单独保存快照，Meta 可选择已验证的版本交给下一轮。首次有效评分后才能申请或获取新标签。
 
 训练光谱以 JSON 列表读入。用布尔掩码筛选波段前，先将波长和强度都转换为 NumPy 数组。Task 使用 `evaluate` 验证训练流程。
 

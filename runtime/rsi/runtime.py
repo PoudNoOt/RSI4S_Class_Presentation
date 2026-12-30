@@ -16,6 +16,7 @@ from rsi.context_policy import AGENT_TRANSPORT_BYTES, load_policy
 from rsi.common import encoded, write_json
 from rsi.host_io import HostIODeadline, run_io
 from rsi.history import OPS as META_HISTORY, publish as publish_history
+from rsi.history_view import evaluation_view
 from rsi.evaluation import valid_score
 from rsi.local_qwen import LocalQwenMemoryError
 from rsi.recovery import StageFailures, failure_report
@@ -432,11 +433,14 @@ class Session:
             except Exception as exc:
                 feedback = {'error': f'{type(exc).__name__}: {exc}', 'validation_cohort': cohort}
             feedback.update({'artifact': artifact['id'], 'task_version': identity, 'meta_version': meta_version,
-                             'automatic': automatic or source == 'example_fallback',
+                             'automatic': automatic or source in ('example_initial', 'example_fallback'),
                              'snapshot': str(attempt), 'valid_primary_score': valid_score(feedback, self.evaluation.state.primary_table)})
             if run_id == 'T00':
+                if (source == 'task_generated' and evaluations
+                        and files.get('model.py') == artifacts[0]['files'].get('model.py')):
+                    source = evaluations[0]['baseline_source']
                 feedback['baseline_source'] = source
-                if feedback['valid_primary_score'] or not self.has_baseline:
+                if not self.has_baseline:
                     baseline_source = source
             if feedback['valid_primary_score']:
                 self.has_baseline = True
@@ -448,15 +452,15 @@ class Session:
             dirty = False
             return feedback
 
-        def fallback_baseline(reason):
+        def evaluate_example(source, reason=None):
             from benchmarks.naturebench_active.baseline import example_source
-            source = example_source('T00')
             written = run_io('write_model', time.monotonic()+self.evaluation_remaining(),
-                             workspace=str(workspace), source_lines=source.splitlines())
+                             workspace=str(workspace), source_lines=example_source('T00').splitlines())
             if written.get('error'):
                 raise ValueError(written['error'])
-            self.journal.add('baseline_fallback', run_id=run_id, reason=reason, **written)
-            return evaluate(source='example_fallback')
+            event = 'baseline_seeded' if source == 'example_initial' else 'baseline_fallback'
+            self.journal.add(event, run_id=run_id, reason=reason, **written)
+            return evaluate(source=source)
 
         def recover_meta(reason):
             # Ignore unvalidated edits and reuse only the published Task and a nonempty snapshot.
@@ -545,6 +549,12 @@ class Session:
                                    write_extra=[task_source])
                 context = {**context, 'workspace': str(workspace),
                            'output_dir': str(workspace / 'output')}
+                dirty = True
+                if run_id == 'T00':
+                    # Preserve the checked reference before Task can edit its own copy.
+                    initial = evaluate_example('example_initial')
+                    failures.observe('evaluate', initial)
+                    context['baseline']['initial_evaluation'] = evaluation_view(initial)
             else:
                 if hasattr(self.evaluation, 'evidence') and not self.distillation:
                     _, candidates = self.evaluation.selection_candidates(self.store.records())
@@ -612,7 +622,6 @@ class Session:
                                            experience=experience)
 
             self.startup_seconds[kind] = time.monotonic() - begin
-            dirty = kind == 'task'
             self.journal.add('session_start', run_id=run_id, agent_kind=kind, version=identity, meta_version=meta_version,
                              max_calls=max_calls, max_tool_calls=None, visible_history=visible,
                              session_info=self.session_info, phase=phase, context_policy=policy)
@@ -992,7 +1001,7 @@ class Session:
                         if not self.has_baseline and (failures.needs_example or stalled) and self.remaining() > 0:
                             reason = error or (evaluations[-1].get('error') if evaluations else None) or 'No valid baseline'
                             fallback = dict(source='example_fallback', reason=reason)
-                            feedback = fallback_baseline(reason)
+                            feedback = evaluate_example('example_fallback', reason)
                             status = 'finished'
                             error = feedback.get('error') if not feedback['valid_primary_score'] else None
                             summary = ('The host evaluated the example baseline after: ' + reason)

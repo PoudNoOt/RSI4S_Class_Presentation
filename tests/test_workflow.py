@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from test_memory import note, plan, task
 from benchmarks.naturebench_active.baseline import write_model
+from benchmarks.naturebench_active.common import sha256
 from benchmarks.naturebench_active.runtime import ActiveEvaluation
 from rsi import harness, runtime
 from rsi.api import Budget
@@ -107,6 +108,13 @@ class Evaluation:
         return candidates[decision["artifact"]], report
 
 
+class FailedInitialFit(Evaluation):
+    def evaluate(self, directory, timeout):
+        if directory.parents[1].name == "T00" and directory.name == "0000":
+            raise TypeError(MASK_ERROR)
+        return super().evaluate(directory, timeout)
+
+
 class Model:
     def __init__(self, budget, journal):
         self.budget = budget
@@ -123,12 +131,7 @@ class Model:
             if stage == "T00":
                 assert "model.py" in text and "fit(task, records)" in text and "predict(model, records)" in text
                 assert "Call evaluate" in text
-                if len(prompts) == 1:
-                    lines = ["def fit(task, records):", "    return 1.0", "def predict(model, records):",
-                             "    return [{'target': model} for row in records]"]
-                    return json.dumps({"tool_name": "write_model", "tool_input": {"source_lines": lines}})
-                if len(prompts) == 2:
-                    return json.dumps({"tool_name": "evaluate", "tool_input": {}})
+                assert "initial_evaluation" in text and "T00-A0" in text and "example_initial" in text
             if stage != "T00":
                 previous = f"T{int(stage[1:])-1:02d}"
                 assert f"run:fixture:{previous}" in text and "add overlap" in text
@@ -150,18 +153,46 @@ class Model:
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_spectrum_error_then_duplicate_commands_or_worker_exit(self):
-        class FailedFit(Evaluation):
-            def evaluate(self, directory, timeout):
-                if directory.parents[1].name == "T00" and directory.name == "0000":
-                    raise TypeError(MASK_ERROR)
-                return super().evaluate(directory, timeout)
+    def test_demo_is_scored_before_task_and_can_be_replaced(self):
+        class Rewrite(Model):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if stage == "T00":
+                    self.budget.calls += 1
+                    turns = self.prompts.setdefault(stage, [])
+                    turns.append(messages)
+                    if len(turns) == 1:
+                        assert "MSE_x1000" in messages[1]["content"] and "T00-A0" in messages[1]["content"]
+                        lines = ["def fit(task, records):", "    return 1.0", "def predict(model, records):",
+                                 "    return [{'target': model} for row in records]"]
+                        return json.dumps({"tool_name": "write_model", "tool_input": {"source_lines": lines}})
+                    if len(turns) == 2:
+                        return json.dumps({"tool_name": "evaluate", "tool_input": {}})
+                    return json.dumps({"response": "Evaluated a replacement predictor"})
+                return super().complete(messages, kind, identity, remaining, **kwargs)
 
+        result, records, events = self.run_fixture(2, Rewrite)
+        self.assertEqual(result["status"], "completed", result.get("error"))
+        self.assertEqual(result["memory"]["baseline"], "T00-A0")
+        self.assertEqual(result["fallback_count"], 0)
+        attempts = records["T00"]["attempts"]
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0]["model_hash"], sha256(ROOT / "example/T00.py"))
+        self.assertNotEqual(attempts[0]["model_hash"], attempts[1]["model_hash"])
+        self.assertEqual(records["T01"]["start"]["artifact"], "T00-A1")
+        self.assertEqual(result["meta_selection"]["decision"]["artifact"], "T00-A0")
+        scores = [e for e in events if e["event"] == "evaluation" and e["run_id"] == "T00"]
+        self.assertEqual([e["baseline_source"] for e in scores], ["example_initial", "task_generated"])
+        self.assertEqual([e["automatic"] for e in scores], [True, False])
+        self.assertLess(events.index(scores[0]), next(i for i, e in enumerate(events) if e["event"] == "agent_llm"))
+
+    def test_spectrum_error_then_duplicate_commands_or_worker_exit(self):
         class RepeatedFit(Model):
             def complete(self, messages, kind, identity, remaining, **kwargs):
                 stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
-                if stage == "T00" and len(self.prompts.get(stage, [])) >= 2:
+                if stage == "T00":
                     self.budget.calls += 1
+                    assert "np.asarray" in messages[1]["content"] and MASK_ERROR in messages[1]["content"]
                     if self.exit_worker:
                         raise APIRequestError("Local Qwen worker exited unexpectedly", retryable=True)
                     return json.dumps({"tool_name": "bash", "tool_input": {"command": "model.fit(None, [])"}})
@@ -172,16 +203,15 @@ class WorkflowTests(unittest.TestCase):
             RepeatedFit.exit_worker = exit_worker
             with self.subTest(exit_worker=exit_worker), patch.object(
                     runtime, "bash", return_value={"returncode": 0, "stdout": ""}) as shell:
-                result, records, events = self.run_fixture(2, RepeatedFit, FailedFit)
+                result, records, events = self.run_fixture(2, RepeatedFit, FailedInitialFit)
                 self.assertEqual(result["status"], "completed", result.get("error"))
                 self.assertEqual(shell.call_count, 0 if exit_worker else 3)
                 self.assertEqual(records["T00"]["baseline_source"], "example_fallback")
                 self.assertEqual(records["T01"]["start"]["artifact"], "T00-A1")
                 scores = [e for e in events if e["event"] == "evaluation" and e["run_id"] == "T00"]
-                self.assertEqual([e["automatic"] for e in scores], [False, True])
+                self.assertEqual([e["automatic"] for e in scores], [True, True])
                 self.assertIsNone(records["T00"]["attempts"][0]["score"])
                 actions = [e["response"] for e in events if e["event"] == "agent_action" and e["run_id"] == "T00"]
-                self.assertIn("np.asarray", actions[1]["repair_instruction"])
                 if not exit_worker:
                     self.assertIn("same result twice", actions[-2]["repair_instruction"])
 
@@ -207,10 +237,11 @@ class WorkflowTests(unittest.TestCase):
         class LargeHistory(Model):
             def complete(self, messages, kind, identity, remaining, **kwargs):
                 stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
-                if stage == "T00" and len(self.prompts.get(stage, [])) >= 2:
+                if stage == "T00":
                     self.budget.calls += 1
-                    if len(self.prompts[stage]) < 6:
-                        self.prompts[stage].append(messages)
+                    turns = self.prompts.setdefault(stage, [])
+                    if len(turns) < 4:
+                        turns.append(messages)
                         return json.dumps({"tool_name": "bash", "tool_input": {"command": "inspect"}})
                     size = sum(len(m["content"]) for m in messages)
                     if not hasattr(self, "failed_size"):
@@ -416,9 +447,10 @@ class WorkflowTests(unittest.TestCase):
                     assert "run:fixture:T00" in messages[1]["content"]
                     assert "Resume the validated model" in messages[1]["content"]
                     return json.dumps({"response": "Continue with the inherited model"})
-                return super().complete(messages, kind, identity, remaining, **kwargs)
+                reply = super().complete(messages, kind, identity, remaining, **kwargs)
+                return reply.replace("T00-A0", "T00-A1")
 
-        result, records, events = self.run_fixture(3, StuckModel)
+        result, records, events = self.run_fixture(3, StuckModel, FailedInitialFit)
         self.assertEqual(result["status"], "completed", result.get("error"))
         self.assertEqual(result["valid_rounds"], 3)
         self.assertEqual(result["autonomous_rounds"], 1)
@@ -427,7 +459,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(records["T01"]["decision"]["round_memory_id"], records["T00"]["id"])
         self.assertEqual(records["T00"]["note_source"], "host_fallback")
         errors = [e["response"] for e in events if e["event"] == "agent_action" and e["response"].get("error")]
-        self.assertEqual(len(errors), 5)
+        self.assertEqual(len(errors), 4)
         self.assertIn("write_run_memory", errors[-2]["repair_instruction"])
 
     def test_no_candidate_skips_final_model_call(self):
