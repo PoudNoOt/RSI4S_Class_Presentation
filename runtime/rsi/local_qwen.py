@@ -16,6 +16,10 @@ PYTHON = Path('/data1/users/sxp/.conda/envs/modal/bin/python')
 MAX_OUTPUT = 4096
 
 
+class LocalQwenMemoryError(APIRequestError):
+    """The worker survived an allocation failure and can accept a shorter request."""
+
+
 def select_gpu(requested, science_gpu):
     def query(kind, fields):
         text = subprocess.check_output(['nvidia-smi', f'--query-{kind}={fields}',
@@ -84,7 +88,10 @@ class LocalQwen:
     def close(self):
         if self.process is None:
             return
-        self.process.stdin.close()
+        try:
+            self.process.stdin.close()
+        except BrokenPipeError:
+            pass
         try:
             self.process.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -96,7 +103,7 @@ class LocalQwen:
     def _receive(self):
         line = self.process.stdout.readline()
         if not line:
-            raise APIRequestError('Local Qwen worker exited unexpectedly')
+            raise APIRequestError('Local Qwen worker exited unexpectedly', retryable=True)
         return json.loads(line)
 
     def bind(self, budget, journal):
@@ -113,7 +120,7 @@ class LocalQwen:
         if remaining is None or remaining <= 0:
             raise BudgetExceeded('Solve time exhausted before local inference')
         if self.process is None or self.process.poll() is not None:
-            raise APIRequestError('Local Qwen worker is unavailable for this request')
+            raise APIRequestError('Local Qwen worker is unavailable for this request', retryable=True)
         request = dict(model=MODEL, messages=messages, max_tokens=MAX_OUTPUT, stream=False,
                        temperature=0, enable_thinking=False)
         reserved = self.budget.reserve(messages, MAX_OUTPUT)
@@ -130,6 +137,10 @@ class LocalQwen:
                 self.process.stdin.flush()
                 reply = self._receive()
             write_json(prefix.with_suffix('.response.json'), reply)
+            if reply.get('error') == 'cuda_out_of_memory':
+                usage = dict(prompt_tokens=reply['prompt_tokens'], completion_tokens=0)
+                self.journal.add('local_qwen_oom', call=call, role=role, version=version, **reply)
+                raise LocalQwenMemoryError('Local Qwen CUDA out of memory during generation', retryable=True)
             if reply.get('error') == 'context_length_exceeded':
                 usage = dict(prompt_tokens=reply['prompt_tokens'], completion_tokens=0)
                 raise APIContextExceeded('Input exceeds the local Qwen context window')
@@ -148,6 +159,6 @@ class LocalQwen:
             return content
         except (TimeoutError, OSError, ValueError) as exc:
             self.close()
-            raise APIRequestError(f'Local Qwen inference failed: {exc}') from exc
+            raise APIRequestError(f'Local Qwen inference failed: {exc}', retryable=isinstance(exc, BrokenPipeError)) from exc
         finally:
             self.budget.settle(reserved, usage)

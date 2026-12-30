@@ -89,7 +89,8 @@ def fetch_data_view(page, request, display_limit):
 def evaluation_view(evaluation):
     """Exact headline scores/cohort and audit flags; large tables stay in records."""
     result, omitted = {}, list(evaluation.get('details_omitted', []))
-    for key in ('attempt', 'artifact', 'snapshot', 'call_id', 'aggregate_improvement',
+    for key in ('attempt', 'artifact', 'snapshot', 'call_id', 'automatic', 'baseline_source', 'repair_instruction',
+                'aggregate_improvement',
                 'selection_metric', 'aggregate_scope', 'metric_comparison', 'generation_validation',
                 'best_aggregate_improvement', 'best_attempt', 'valid_primary_score',
                 'task_version', 'meta_version', 'validation_cohort', 'validation_coverage', 'raw_scores',

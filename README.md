@@ -31,6 +31,8 @@ bash start.sh run --rounds 3 --no-publish
 
 加载 Qwen3-8B 时启用两倍 YaRN，输入和输出共用 **65,536 个 token**。关闭思考模式，按贪心解码。每次最多输出 4,096 个 token，输入超过 61,440 个 token 时，输出上限缩减为剩余的上下文空间。实际配置记录在本次运行的 `calls/model_limits.json`。
 
+推理遇到 CUDA 显存不足时，worker 释放缓存并报告本次输入长度、输出上限和可用显存。启用历史归档时，宿主在当前阶段最多重试一次，将历史归档阈值收紧到 24,000 字符，保留最近约 12,000 字符及完整的最新对话。原始记录仍可按 ID 读取。相关事件为 `local_qwen_oom` 和 `local_qwen_history_reduced`。
+
 科学模型评测默认使用 CPU。如果需要单独使用 NVIDIA 卡进行评测，先为 Python 3.12 环境安装[依赖](runtime/requirements.txt)与 CUDA 版 PyTorch，确保 `nvidia-smi` 可用，再运行 `MAT05_PYTHON=/opt/your-env/bin/python bash start.sh run --gpu 0`。示例的树模型仍使用 CPU。
 
 ## Bubblewrap 隔离
@@ -49,7 +51,9 @@ API 密钥、组织方私有标签和共享记忆数据库由宿主管理。CPU 
 
 T00 启动前，宿主按区域数量分层，用固定种子 0 将 D0 的 557 条记录划为 457 条训练、100 条验证。Task 用 `write_model` 逐行提交 Python 源码，宿主检查语法和 `fit`、`predict` 入口后写入 `model.py`。Task 调用 `evaluate` 完成训练和验证。首次有效评分后才能申请或获取新标签。
 
-T00 写模型或评测累计失败两次时，宿主在剩余预算内用 [示例 T00](example/T00.py) 走同一评测流程，并在记录中标记 `baseline_source=example_fallback`。模型回复解析错误也会计入失败。其他操作连续两次出现相同错误时提供修复提示，连续三次相同错误或单阶段累计五次错误时停止重试。
+训练光谱以 JSON 列表读入。用布尔掩码筛选波段前，先将波长和强度都转换为 NumPy 数组。Task 使用 `evaluate` 验证训练流程。
+
+T00 写模型或评测累计失败两次、达到重试上限或遇到可恢复的推理中断时，若仍无有效基线，宿主在剩余预算内用 [示例 T00](example/T00.py) 走同一评测流程。记录中的 `baseline_source=example_fallback` 标明来源，`automatic` 标明是否由宿主发起评测。模型回复解析错误也会计入失败。连续两次出现相同错误时提供修复提示，连续三次相同错误或单阶段累计五次错误时停止重试。Task 连续执行相同命令且输出相同时，也会在第二次收到提示并在第三次停止重复，即使退出码为 0。
 
 每次常规 Meta 最多使用 30 次模型调用或 300 秒，先到为准。达到上限或重试失败时，宿主保留已核验的 Task 版本，补齐事实记录并给出继续验证或修复模型的策略。没有合格模型时，宿主直接记录 `no_submission`。本地推理进程退出后，后续需要推理的阶段可在预算内重启一次，并核对模型配置。
 

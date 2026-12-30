@@ -31,6 +31,8 @@ model, then runs prediction in a different worker that can read only unlabeled
 validation inputs and that fitted model. Predictions are one dictionary per input,
 in input order. Training records contain sample_id, instance, group_id, inputs,
 label; prediction records omit label. IDs are alignment keys, not features.
+The spectrum fields are JSON lists. Convert both lists to NumPy arrays before
+indexing with a boolean mask. Use evaluate with the registered training data.
 Choose your own internal CV design. Do not read external files or network data.
 
 Use `problem/data/samples.sqlite` for bulk analysis. `fetch_data` previews up to ten

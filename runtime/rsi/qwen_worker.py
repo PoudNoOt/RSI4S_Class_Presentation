@@ -51,10 +51,24 @@ def main():
         if limit <= 0:
             send(dict(error='context_length_exceeded', prompt_tokens=count))
             continue
-        with torch.inference_mode():
-            output = model.generate(**inputs.to('cuda:0'), do_sample=False,
-                                    max_new_tokens=limit, pad_token_id=tokenizer.eos_token_id)
-        tokens = output[0, count:].tolist()
+        try:
+            with torch.inference_mode():
+                output = model.generate(**inputs.to('cuda:0'), do_sample=False,
+                                        max_new_tokens=limit, pad_token_id=tokenizer.eos_token_id)
+            tokens = output[0, count:].tolist()
+            del output
+        except torch.cuda.OutOfMemoryError:
+            # Leave the exception scope before clearing the cache. Its traceback
+            # can retain tensors from the failed generation.
+            tokens = None
+        finally:
+            del inputs
+        if tokens is None:
+            torch.cuda.empty_cache()
+            free_bytes, _ = torch.cuda.mem_get_info()
+            send(dict(error='cuda_out_of_memory', prompt_tokens=count, max_new_tokens=limit,
+                      free_bytes=free_bytes, allocated_bytes=torch.cuda.memory_allocated(0)))
+            continue
         eos = model.generation_config.eos_token_id
         stop_ids = eos if isinstance(eos, list) else [eos]
         reason = 'stop' if tokens[-1] in stop_ids else 'length'

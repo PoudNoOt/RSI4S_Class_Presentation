@@ -17,6 +17,7 @@ from rsi.common import encoded, write_json
 from rsi.host_io import HostIODeadline, run_io
 from rsi.history import OPS as META_HISTORY, publish as publish_history
 from rsi.evaluation import valid_score
+from rsi.local_qwen import LocalQwenMemoryError
 from rsi.recovery import StageFailures
 from rsi.development import Development, bash, reusable_parent
 from rsi.sandbox import Sandbox, assert_plain_tree
@@ -383,6 +384,7 @@ class Session:
         deadline_handoff = False
         fallback = None
         baseline_source = None
+        memory_retry = False
         failures = StageFailures(kind, baseline=run_id == 'T00')
 
         def snapshot(deadline):
@@ -401,7 +403,9 @@ class Session:
             cohort = None
             if hasattr(self.evaluation, 'evidence'):
                 cohort = self.evaluation.validation_cohort(deadline=deadline)
-            if automatic and artifacts and evaluations and files == artifacts[-1]['files'] and cohort == evaluations[-1].get('validation_cohort') and not hasattr(self.evaluation, 'reuse_evaluation'):
+            if (automatic and evaluations and files == artifacts[-1]['files']
+                    and cohort == evaluations[-1].get('validation_cohort')
+                    and (not evaluations[-1]['valid_primary_score'] or not hasattr(self.evaluation, 'reuse_evaluation'))):
                 dirty = False
                 self.journal.add('evaluation_reused', run_id=run_id, artifact=artifacts[-1]['id'],
                                  reason='Identical workspace and validation membership')
@@ -424,8 +428,9 @@ class Session:
                                      reason='Automatic handoff with identical verified scientific inputs',
                                      source_artifact=evaluations[-1].get('artifact'))
             except Exception as exc:
-                feedback = {'error': f'{type(exc).__name__}: {exc}'}
+                feedback = {'error': f'{type(exc).__name__}: {exc}', 'validation_cohort': cohort}
             feedback.update({'artifact': artifact['id'], 'task_version': identity, 'meta_version': meta_version,
+                             'automatic': automatic or source == 'example_fallback',
                              'snapshot': str(attempt), 'valid_primary_score': valid_score(feedback, self.evaluation.state.primary_table)})
             if run_id == 'T00':
                 feedback['baseline_source'] = source
@@ -696,6 +701,18 @@ class Session:
                     try:
                         options = {'purpose': purpose} if purpose else {}
                         response = {'text': self.client.complete(messages, kind, identity, self.remaining(), **options)}
+                    except LocalQwenMemoryError as exc:
+                        if memory_retry or not prompt_context.history:
+                            raise
+                        # Archive complete turns through the existing history mechanism.
+                        # The next request keeps the task, system rules and recent evidence.
+                        memory_retry = True
+                        history = prompt_context.history
+                        history.trigger = min(history.trigger, 24000)
+                        history.recent = min(history.recent, 12000)
+                        self.journal.add('local_qwen_history_reduced', run_id=run_id, call=self.client.budget.calls,
+                                         trigger_chars=history.trigger, recent_chars=history.recent)
+                        response = {'error': str(exc) + '. Retrying with less conversation history.'}
                     except APIOutputTruncated as exc:
                         response = {'error': str(exc), 'text': str(exc)}
                     except APIContextExceeded as exc:
@@ -873,7 +890,7 @@ class Session:
                                 'Repair the required successor code/submission, then finish again; '
                                 'the same shared clock and API ledger continue.')
                 operation = (request.get('tool_name') or op) if op == 'tool_error' else op
-                stop_reason = failures.observe(operation, response)
+                stop_reason = failures.observe(operation, response, request)
                 record = {'turn': turn, 'request': request, 'response': response,
                           'tool_call': self.tool_calls if op not in ('finish', 'tool_error') else None}
                 trace.append(record)
@@ -954,11 +971,15 @@ class Session:
                         handoff['artifact'] = artifact['id']
                         self.journal.add('data_request_snapshot', run_id=run_id,
                                          artifact=artifact['id'], evaluated=False)
-                    elif (run_id == 'T00' and not self.has_baseline and status in ('finished', 'retry_limit', 'call_allocation')
-                          and self.remaining() > 0):
+                    elif (run_id == 'T00' and not self.has_baseline and self.remaining() > 0
+                          and (status in ('finished', 'retry_limit', 'call_allocation')
+                               or (status == 'api_error' and failure['retryable']))):
                         if dirty and not failures.needs_example and (workspace / 'model.py').is_file():
-                            failures.observe('evaluate', evaluate(automatic=True))
-                        if failures.needs_example and self.remaining() > 0:
+                            feedback = evaluate(automatic=True)
+                            if not feedback.get('reused'):
+                                failures.observe('evaluate', feedback)
+                        stalled = status in ('retry_limit', 'api_error')
+                        if not self.has_baseline and (failures.needs_example or stalled) and self.remaining() > 0:
                             reason = error or (evaluations[-1].get('error') if evaluations else None) or 'No valid baseline'
                             fallback = dict(source='example_fallback', reason=reason)
                             feedback = fallback_baseline(reason)

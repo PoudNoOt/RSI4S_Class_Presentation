@@ -1,5 +1,6 @@
 """Run the actual scheduler, agent entry points and tools with offline fixtures."""
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
+from io import StringIO
 import json
 from pathlib import Path
 import runpy
@@ -14,11 +15,12 @@ from test_memory import note, plan, task
 from benchmarks.naturebench_active.baseline import write_model
 from benchmarks.naturebench_active.runtime import ActiveEvaluation
 from rsi import harness, runtime
+from rsi.api import Budget
 from rsi.common import digest
 from rsi.context import ToolResults
 from rsi.history_view import json_bytes
-from rsi.local_qwen import APIRequestError, LocalQwen
-from rsi.recovery import StageFailures
+from rsi.local_qwen import APIRequestError, LocalQwen, LocalQwenMemoryError
+from rsi.recovery import MASK_ERROR, StageFailures
 from rsi.store import hashes
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -148,6 +150,82 @@ class Model:
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_spectrum_error_then_duplicate_commands_or_worker_exit(self):
+        class FailedFit(Evaluation):
+            def evaluate(self, directory, timeout):
+                if directory.parents[1].name == "T00" and directory.name == "0000":
+                    raise TypeError(MASK_ERROR)
+                return super().evaluate(directory, timeout)
+
+        class RepeatedFit(Model):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if stage == "T00" and len(self.prompts.get(stage, [])) >= 2:
+                    self.budget.calls += 1
+                    if self.exit_worker:
+                        raise APIRequestError("Local Qwen worker exited unexpectedly", retryable=True)
+                    return json.dumps({"tool_name": "bash", "tool_input": {"command": "model.fit(None, [])"}})
+                reply = super().complete(messages, kind, identity, remaining, **kwargs)
+                return reply.replace("T00-A0", "T00-A1")
+
+        for exit_worker in (False, True):
+            RepeatedFit.exit_worker = exit_worker
+            with self.subTest(exit_worker=exit_worker), patch.object(
+                    runtime, "bash", return_value={"returncode": 0, "stdout": ""}) as shell:
+                result, records, events = self.run_fixture(2, RepeatedFit, FailedFit)
+                self.assertEqual(result["status"], "completed", result.get("error"))
+                self.assertEqual(shell.call_count, 0 if exit_worker else 3)
+                self.assertEqual(records["T00"]["baseline_source"], "example_fallback")
+                self.assertEqual(records["T01"]["start"]["artifact"], "T00-A1")
+                scores = [e for e in events if e["event"] == "evaluation" and e["run_id"] == "T00"]
+                self.assertEqual([e["automatic"] for e in scores], [False, True])
+                self.assertIsNone(records["T00"]["attempts"][0]["score"])
+                actions = [e["response"] for e in events if e["event"] == "agent_action" and e["run_id"] == "T00"]
+                self.assertIn("np.asarray", actions[1]["repair_instruction"])
+                if not exit_worker:
+                    self.assertIn("same result twice", actions[-2]["repair_instruction"])
+
+    def test_qwen_oom_preserves_worker_and_accounts_for_input(self):
+        with tempfile.TemporaryDirectory() as temp, patch("rsi.local_qwen.select_gpu", return_value=(0, "gpu")):
+            worker = LocalQwen(temp)
+            worker.journal = SimpleNamespace(add=lambda *args, **kwargs: None)
+            worker.budget = Budget({"api_calls": None, "api_tokens": None}, worker.journal)
+            reply = {"error": "cuda_out_of_memory", "prompt_tokens": 22000, "free_bytes": 1000}
+            worker.process = SimpleNamespace(stdin=StringIO(), stdout=StringIO(json.dumps(reply) + "\n"),
+                                             poll=lambda: None)
+            with patch("rsi.local_qwen.request_deadline", return_value=nullcontext()):
+                with self.assertRaises(LocalQwenMemoryError):
+                    worker.complete([{"role": "user", "content": "test"}], "task", "v1", 120)
+                self.assertEqual(worker.budget.prompt_tokens, 22000)
+                self.assertEqual(worker.budget.completion_tokens, 0)
+                self.assertIsNotNone(worker.process)
+                with self.assertRaises(APIRequestError) as exited:
+                    worker.complete([{"role": "user", "content": "test"}], "task", "v1", 120)
+                self.assertTrue(exited.exception.retryable)
+
+    def test_shorter_context_after_oom(self):
+        class LargeHistory(Model):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if stage == "T00" and len(self.prompts.get(stage, [])) >= 2:
+                    self.budget.calls += 1
+                    if len(self.prompts[stage]) < 6:
+                        self.prompts[stage].append(messages)
+                        return json.dumps({"tool_name": "bash", "tool_input": {"command": "inspect"}})
+                    size = sum(len(m["content"]) for m in messages)
+                    if not hasattr(self, "failed_size"):
+                        self.failed_size = size
+                        raise LocalQwenMemoryError("CUDA out of memory", retryable=True)
+                    assert size < self.failed_size and any("history_archive" in m["content"] for m in messages)
+                    return json.dumps({"response": "Complete"})
+                return super().complete(messages, kind, identity, remaining, **kwargs)
+
+        replies = [dict(returncode=0, stdout=str(i) * 9000) for i in range(4)]
+        with patch.object(runtime, "bash", side_effect=replies):
+            result, _, events = self.run_fixture(1, LargeHistory)
+        self.assertEqual(result["status"], "completed", result.get("error"))
+        self.assertEqual(sum(e["event"] == "local_qwen_history_reduced" for e in events), 1)
+
     def test_rejected_model_keeps_previous_source(self):
         with tempfile.TemporaryDirectory() as temp:
             lines = ["def fit(task, records):", "    return 1", "def predict(model, records):", "    return []"]

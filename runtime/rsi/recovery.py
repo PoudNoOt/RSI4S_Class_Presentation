@@ -1,5 +1,7 @@
-"""Bound repeat failures without counting successful model requests as progress."""
+"""Bound repeated failures and identical scientific commands within a stage."""
 from rsi.memory_policy import error_key
+
+MASK_ERROR = 'only integer scalar arrays can be converted to a scalar index'
 
 
 def repair_hint(operation, error, kind):
@@ -14,6 +16,10 @@ def repair_hint(operation, error, kind):
                 'For a missing baseline use action="repair" and expected="unknown".')
     if operation == 'select_validation':
         return 'Use acquired sample IDs from samples.sqlite. The T00 validation set is already registered.'
+    if operation == 'evaluate' and MASK_ERROR in error:
+        return ('The spectrum fields are JSON lists. Convert both xs and ys with np.asarray(..., dtype=float) '
+                'before using ys[(np.abs(xs) > 300) & (np.abs(xs) < 450)]. '
+                'Save the corrected source with write_model and call evaluate on the real training records.')
     if kind == 'task' and operation in ('write_model', 'bash', 'evaluate', 'tool_error'):
         return ('Call write_model with source_lines, one JSON string per source line. '
                 'Define fit(task, records) and predict(model, records), then call evaluate.')
@@ -30,8 +36,30 @@ class StageFailures:
         self.consecutive = 0
         self.last = None
         self.baseline_failures = 0
+        self.last_command = None
+        self.command_streak = 0
 
-    def observe(self, operation, response):
+    def repeated_command(self, operation, response, request):
+        # Ignore changing log paths, timers and process IDs. A shell may return
+        # zero even when a program printed an exception or did no useful work.
+        if self.kind != 'task' or operation in ('get_time', 'read_tool_result'):
+            return False
+        if operation not in ('bash', 'python') or not request or request.get('op') != operation:
+            self.last_command = None
+            self.command_streak = 0
+            return False
+        key = (operation, request.get('command', request.get('code')),
+               response.get('returncode'), response.get('stdout'))
+        self.command_streak = self.command_streak + 1 if key == self.last_command else 1
+        self.last_command = key
+        if self.command_streak == 2:
+            response['repair_instruction'] = ('This command returned the same result twice. Stop repeating it. '
+                                              'Use the evaluation traceback to repair model.py with write_model, '
+                                              'then call evaluate. Do not fit an empty list.')
+        return self.command_streak >= 3
+
+    def observe(self, operation, response, request=None):
+        repeated = self.repeated_command(operation, response, request)
         error = response.get('error')
         if not error and response.get('returncode'):
             error = response.get('reason') or f"exit status {response['returncode']}"
@@ -42,13 +70,15 @@ class StageFailures:
             self.consecutive = 0
             if operation == 'evaluate':
                 self.baseline = False
+            if repeated:
+                return f'Three identical {operation} commands with unchanged output'
             return None
 
         self.total += 1
         key = (operation, error_key(str(error)))
         self.consecutive = self.consecutive + 1 if key == self.last else 1
         self.last = key
-        if self.consecutive == 2:
+        if self.consecutive == 2 or (operation == 'evaluate' and MASK_ERROR in str(error)):
             response['repair_instruction'] = repair_hint(operation, str(error), self.kind)
         if self.baseline and operation in ('write_model', 'bash', 'evaluate', 'tool_error'):
             self.baseline_failures += 1
