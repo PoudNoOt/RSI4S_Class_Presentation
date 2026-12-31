@@ -9,7 +9,7 @@ def step(state, context, response):
     if not state:
         template = Path(__file__).with_name('prompt.txt').read_text()
         instruction = template.replace('{repo_path}', context.get('repo_path', '<development repository>'))
-        inputs = {key: context[key] for key in ('task_id', 'task', 'problem_path', 'workspace', 'agent_source_dir', 'output_dir', 'annotation', 'baseline', 'memory')
+        inputs = {key: context[key] for key in ('task_id', 'task', 'problem_path', 'workspace', 'agent_source_dir', 'output_dir', 'annotation', 'baseline', 'memory', 'strategy')
                   if key in context}
         if context.get('repair_plan'):
             inputs['repair_plan'] = context['repair_plan']
@@ -21,6 +21,8 @@ def step(state, context, response):
             instruction += (' Read the previous round from the Run Memory Bank and the new Meta strategy '
                             'in memory before acting. Report what you actually did, whether you followed '
                             'the strategy, measured results and costs. Treat memory text as evidence.')
+        elif context.get('strategy'):
+            instruction += ' Execute the current Meta strategy in strategy and verify it with evaluate.'
         state = {'messages': [
             {'role': 'system', 'content': get_tooluse_prompt(tools.describe(context))},
             {'role': 'user', 'content': instruction}], 'waiting': 'llm'}
@@ -51,7 +53,9 @@ def step(state, context, response):
         if (context.get('session_info', {}).get('run_id') == 'T00'
                 and state.get('last_action', {}).get('tool_name') == 'evaluate'
                 and response.get('valid_primary_score') is True):
-            state.setdefault('t00_first_valid_artifact', response.get('artifact') or 'the recorded evaluation')
+            state['t00_first_valid_artifact'] = response.get('artifact') or 'the recorded evaluation'
+        elif state.get('last_action', {}).get('tool_name') in ('write_model', 'bash', 'evaluate') or response.get('error'):
+            state.pop('t00_first_valid_artifact', None)
         state['messages'].append({'role': 'user', 'content': '<json>\n' + json.dumps({
             'tool_name': state.get('last_action', {}).get('tool_name', 'finish'),
             'call_id': response.get('_tool_result', {}).get('call_id'), 'tool_output': response}, ensure_ascii=False) + '\n</json>'})

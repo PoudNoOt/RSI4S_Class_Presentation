@@ -30,9 +30,9 @@ def tools(context):
         "hypothesis": _text("Testable prediction, recorded before the next Task starts"),
         "expected": {"type": "string", "enum": ["decrease", "increase", "unchanged", "unknown"]},
         "action": ACTION,
-        "strategy": _text("Specific instructions for the next Task"),
+        "strategy": _text("One concrete change to implement and verify with evaluate. Name the relevant code or data."),
         "basis": _text("Why this action is justified by the evidence and remaining budget"),
-        "shared_memory_id": _text("Optional. Use only an ID from the returned Shared Task Memory Bank matches."),
+        "shared_memory_id": _text("Optional. Omit when no match is used. Otherwise use a returned shared ID."),
         "condition_differences": _text("Compare starting conditions and explain any conflicting evidence"),
     }
     if context.get("failure_report", {}).get("needs_repair"):

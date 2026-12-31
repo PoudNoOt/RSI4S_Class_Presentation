@@ -23,6 +23,7 @@ from rsi.history_view import json_bytes
 from rsi.local_qwen import APIRequestError, LocalQwen, LocalQwenMemoryError
 from rsi.recovery import MASK_ERROR, StageFailures
 from rsi.store import hashes
+from rsi.strategy import execution_evidence, model_fingerprint
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -37,6 +38,8 @@ def agent_step(agent, state, context, response):
 
 
 def io(operation, deadline, **args):
+    if operation == "model_fingerprint":
+        return model_fingerprint(Path(args["source"]) / "model.py")
     if operation == "write_model":
         return write_model(**args)
     if operation == "hashes":
@@ -115,6 +118,12 @@ class FailedInitialFit(Evaluation):
         return super().evaluate(directory, timeout)
 
 
+def write_predictor(value):
+    lines = ["def fit(task, records):", f"    return {value}.0",
+             "def predict(model, records):", "    return [{'target': model} for row in records]"]
+    return json.dumps({"tool_name": "write_model", "tool_input": {"source_lines": lines}})
+
+
 class Model:
     def __init__(self, budget, journal):
         self.budget = budget
@@ -132,9 +141,15 @@ class Model:
                 assert "model.py" in text and "fit(task, records)" in text and "predict(model, records)" in text
                 assert "Call evaluate" in text
                 assert "initial_evaluation" in text and "T00-A0" in text and "example_initial" in text
-            if stage != "T00":
+                if len(prompts) == 1:
+                    return json.dumps({"tool_name": "evaluate", "tool_input": {}})
+            else:
                 previous = f"T{int(stage[1:])-1:02d}"
                 assert f"run:fixture:{previous}" in text and "add overlap" in text
+                if len(prompts) == 1:
+                    return write_predictor(int(stage[1:]))
+                if len(prompts) == 2:
+                    return json.dumps({"tool_name": "evaluate", "tool_input": {}})
             return json.dumps({"response": "Completed the requested experiment"})
         if stage == "M-final":
             assert "finish_experiment.memory" in text
@@ -144,6 +159,9 @@ class Model:
             return json.dumps({"tool_name": "finish_experiment", "tool_input": {
                 "artifact": "T00-A0", "reason": "Select the baseline for this test", "memory": note(39)}})
         if len(prompts) == 1:
+            if "Call plan_next directly" in text:
+                return json.dumps({"tool_name": "plan_next", "tool_input": {
+                    "strategy": "Check the inherited baseline with evaluate", "basis": "Task failure"}})
             assert "call write_run_memory" in text and "then call plan_next" in text
             assert "return a final response" not in text.lower()
             return json.dumps({"tool_name": "write_run_memory", "tool_input": {
@@ -153,6 +171,103 @@ class Model:
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_rejects_promise_and_cosmetic_rewrite_then_accepts_actual_change(self):
+        class Attempts(Model):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if stage == "T01":
+                    self.budget.calls += 1
+                    turns = self.prompts.setdefault(stage, [])
+                    turns.append(messages)
+                    if len(turns) == 1:
+                        return json.dumps({"response": "I will evaluate this model later"})
+                    if len(turns) == 2:
+                        assert "Call evaluate yourself" in messages[-2]["content"]
+                        source = (ROOT / "example/T00.py").read_text(encoding="utf-8")
+                        lines = ["# Unchanged predictor", *[line for line in source.splitlines() if line.strip()]]
+                        return json.dumps({"tool_name": "write_model", "tool_input": {"source_lines": lines}})
+                    if len(turns) in (3, 6):
+                        return json.dumps({"tool_name": "evaluate", "tool_input": {}})
+                    if len(turns) == 5:
+                        assert "Formatting alone" in messages[-2]["content"]
+                        return write_predictor(2)
+                    return json.dumps({"response": "Completed"})
+                reply = super().complete(messages, kind, identity, remaining, **kwargs)
+                if stage == "M00" and len(self.prompts[stage]) == 2:
+                    return json.dumps({"tool_name": "plan_next", "tool_input": dict(plan(), shared_memory_id=" ")})
+                return reply
+
+        result, records, events = self.run_fixture(2, Attempts)
+        self.assertEqual(result["status"], "completed", result.get("error"))
+        self.assertEqual(result["fallback_count"], 0)
+        self.assertNotIn("shared_memory_id", records["T01"]["decision"])
+        self.assertEqual(records["T01"]["result"]["artifact"], "T01-A1")
+        self.assertIsNone(records["T01"]["attempts"][0]["improvement_pct"])
+        self.assertTrue(records["T01"]["task_execution"]["model_changed"])
+        self.assertEqual(sum(e.get("run_id") == "T01" and e["event"] == "evaluation" for e in events), 2)
+
+    def test_validation_reuse_and_stale_model_handoff(self):
+        class Recheck(Model):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if stage == "T01":
+                    self.budget.calls += 1
+                    turns = self.prompts.setdefault(stage, [])
+                    turns.append(messages)
+                    if len(turns) == 1:
+                        return json.dumps({"tool_name": "request_labels", "tool_input": {"reason": "More data"}})
+                    if len(turns) == 2:
+                        assert "Call evaluate yourself" in messages[-2]["content"]
+                        return json.dumps({"tool_name": "evaluate", "tool_input": {}})
+                    return json.dumps({"response": "Rechecked the inherited model"})
+                if stage == "T02":
+                    self.budget.calls += 1
+                    turns = self.prompts.setdefault(stage, [])
+                    turns.append(messages)
+                    if len(turns) in (1, 3):
+                        return write_predictor(len(turns))
+                    if len(turns) == 2:
+                        return json.dumps({"tool_name": "evaluate", "tool_input": {}})
+                    return json.dumps({"response": "Done"})
+                reply = super().complete(messages, kind, identity, remaining, **kwargs)
+                if stage == "M00" and len(self.prompts[stage]) == 2:
+                    return json.dumps({"tool_name": "plan_next", "tool_input": dict(plan(), action="validation")})
+                return reply
+
+        result, records, events = self.run_fixture(3, Recheck)
+        self.assertEqual(result["incomplete_rounds"], ["T02"])
+        self.assertEqual(result["reused_model_rounds"], ["T01"])
+        self.assertFalse(records["T01"]["verified_evidence"])
+        self.assertIsNone(records["T01"]["result"]["improvement_pct"])
+        self.assertTrue(records["T01"]["task_execution"]["active_evaluation"])
+        self.assertEqual(sum(e["event"] == "model_reused" for e in events), 1)
+        self.assertIn("changed after evaluation", records["T02"]["failure_report"]["message"])
+        self.assertEqual(records["T02"]["evaluations"], 1)
+
+    def test_label_and_combined_actions_require_actual_training_changes(self):
+        base = dict(valid_primary_score=True, model_fingerprint="base", automatic=False,
+                    training_audit={"authorized_training_sha256": "train"})
+        augmented = dict(base, training_audit={"authorized_training_sha256": "train+Q"})
+        self.assertFalse(execution_evidence("labels", base, base)["strategy_executed"])
+        self.assertTrue(execution_evidence("labels", base, augmented)["strategy_executed"])
+        self.assertFalse(execution_evidence("combined", base, augmented)["strategy_executed"])
+        self.assertTrue(execution_evidence("combined", base, dict(augmented, model_fingerprint="new"))["strategy_executed"])
+
+    def test_early_finish_never_earns_an_automatic_score(self):
+        class Promise(Model):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                if kind == "task":
+                    self.budget.calls += 1
+                    return json.dumps({"response": "I will follow the strategy and evaluate."})
+                return super().complete(messages, kind, identity, remaining, **kwargs)
+
+        result, records, events = self.run_fixture(2, Promise)
+        self.assertEqual(result["incomplete_rounds"], ["T00", "T01"])
+        self.assertEqual(result["active_evaluation_rounds"], 0)
+        self.assertEqual(result["valid_rounds"], 1)
+        self.assertEqual(records["T01"]["evaluations"], 0)
+        self.assertEqual([e["artifact"] for e in events if e["event"] == "evaluation"], ["T00-A0"])
+
     def test_demo_is_scored_before_task_and_can_be_replaced(self):
         class Rewrite(Model):
             def complete(self, messages, kind, identity, remaining, **kwargs):
@@ -163,9 +278,7 @@ class WorkflowTests(unittest.TestCase):
                     turns.append(messages)
                     if len(turns) == 1:
                         assert "MSE_x1000" in messages[1]["content"] and "T00-A0" in messages[1]["content"]
-                        lines = ["def fit(task, records):", "    return 1.0", "def predict(model, records):",
-                                 "    return [{'target': model} for row in records]"]
-                        return json.dumps({"tool_name": "write_model", "tool_input": {"source_lines": lines}})
+                        return write_predictor(0)
                     if len(turns) == 2:
                         return json.dumps({"tool_name": "evaluate", "tool_input": {}})
                     return json.dumps({"response": "Evaluated a replacement predictor"})
@@ -196,6 +309,12 @@ class WorkflowTests(unittest.TestCase):
                     if self.exit_worker:
                         raise APIRequestError("Local Qwen worker exited unexpectedly", retryable=True)
                     return json.dumps({"tool_name": "bash", "tool_input": {"command": "model.fit(None, [])"}})
+                if stage == "T01":
+                    self.budget.calls += 1
+                    if not self.prompts.get(stage):
+                        self.prompts[stage] = [messages]
+                        return json.dumps({"tool_name": "evaluate", "tool_input": {}})
+                    return json.dumps({"response": "Rechecked baseline"})
                 reply = super().complete(messages, kind, identity, remaining, **kwargs)
                 return reply.replace("T00-A0", "T00-A1")
 
@@ -204,7 +323,8 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(exit_worker=exit_worker), patch.object(
                     runtime, "bash", return_value={"returncode": 0, "stdout": ""}) as shell:
                 result, records, events = self.run_fixture(2, RepeatedFit, FailedInitialFit)
-                self.assertEqual(result["status"], "completed", result.get("error"))
+                self.assertEqual(result["incomplete_rounds"], ["T00"])
+                self.assertEqual(result["recovered_rounds"], 1)
                 self.assertEqual(shell.call_count, 0 if exit_worker else 3)
                 self.assertEqual(records["T00"]["baseline_source"], "example_fallback")
                 self.assertEqual(records["T01"]["start"]["artifact"], "T00-A1")
@@ -247,7 +367,10 @@ class WorkflowTests(unittest.TestCase):
                     if not hasattr(self, "failed_size"):
                         self.failed_size = size
                         raise LocalQwenMemoryError("CUDA out of memory", retryable=True)
-                    assert size < self.failed_size and any("history_archive" in m["content"] for m in messages)
+                    if len(turns) == 4:
+                        assert size < self.failed_size and any("history_archive" in m["content"] for m in messages)
+                        turns.append(messages)
+                        return json.dumps({"tool_name": "evaluate", "tool_input": {}})
                     return json.dumps({"response": "Complete"})
                 return super().complete(messages, kind, identity, remaining, **kwargs)
 
@@ -372,6 +495,9 @@ class WorkflowTests(unittest.TestCase):
                 if stage == "T02":
                     self.budget.calls += 1
                     assert "Convert ys to a NumPy array" in text and "run:fixture:T01" in text
+                    if not self.prompts.get(stage):
+                        self.prompts[stage] = [messages]
+                        return json.dumps({"tool_name": "evaluate", "tool_input": {}})
                     return json.dumps({"response": "Check inherited baseline"})
                 return super().complete(messages, kind, identity, remaining, **kwargs)
 
@@ -383,7 +509,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNone(records["T01"]["result"]["score"])
         self.assertEqual(records["T01"]["note_source"], "host_evidence")
         self.assertEqual(records["T02"]["decision"]["action"], "repair")
-        self.assertEqual(records["T02"]["start"]["artifact"], "T00-A0")
+        self.assertEqual(records["T02"]["start"]["artifact"], "T00-A1")
         self.assertEqual(result["failure_records"][0]["repair"]["source"], "meta")
         self.assertEqual(sum(e["event"] == "repair_result" for e in events), 1)
 
@@ -397,6 +523,9 @@ class WorkflowTests(unittest.TestCase):
                 if stage == "T02":
                     self.budget.calls += 1
                     assert "repair_plan" in messages[1]["content"]
+                    if not self.prompts.get(stage):
+                        self.prompts[stage] = [messages]
+                        return json.dumps({"tool_name": "evaluate", "tool_input": {}})
                     return json.dumps({"response": "Check inherited model"})
                 return super().complete(messages, kind, identity, remaining, **kwargs)
 
@@ -419,6 +548,8 @@ class WorkflowTests(unittest.TestCase):
         result, records, events = self.run_fixture(40)
         self.assertEqual(result["status"], "completed", result.get("error"))
         self.assertEqual(result["completed_task_runs"], 40)
+        self.assertEqual(result["active_evaluation_rounds"], 40)
+        self.assertEqual(result["reused_model_rounds"], [])
         self.assertEqual(result["autonomous_rounds"], 40)
         self.assertEqual(result["fallback_count"], 0)
         self.assertEqual(result["memory"]["published_version"], 1)
@@ -445,13 +576,16 @@ class WorkflowTests(unittest.TestCase):
                 if stage == "T01":
                     self.budget.calls += 1
                     assert "run:fixture:T00" in messages[1]["content"]
-                    assert "Resume the validated model" in messages[1]["content"]
+                    assert "Inspect the failure report" in messages[1]["content"]
+                    if not self.prompts.get(stage):
+                        self.prompts[stage] = [messages]
+                        return json.dumps({"tool_name": "evaluate", "tool_input": {}})
                     return json.dumps({"response": "Continue with the inherited model"})
                 reply = super().complete(messages, kind, identity, remaining, **kwargs)
                 return reply.replace("T00-A0", "T00-A1")
 
         result, records, events = self.run_fixture(3, StuckModel, FailedInitialFit)
-        self.assertEqual(result["status"], "completed", result.get("error"))
+        self.assertEqual(result["incomplete_rounds"], ["T00"])
         self.assertEqual(result["valid_rounds"], 3)
         self.assertEqual(result["autonomous_rounds"], 1)
         self.assertEqual(result["fallback_count"], 2)
@@ -460,7 +594,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(records["T00"]["note_source"], "host_fallback")
         errors = [e["response"] for e in events if e["event"] == "agent_action" and e["response"].get("error")]
         self.assertEqual(len(errors), 4)
-        self.assertIn("write_run_memory", errors[-2]["repair_instruction"])
+        self.assertIn("shared_memory_id", errors[-2]["repair_instruction"])
 
     def test_no_candidate_skips_final_model_call(self):
         class RetryModel(Model):
@@ -491,7 +625,13 @@ class WorkflowTests(unittest.TestCase):
                     return json.dumps({"tool_name": "get_time", "tool_input": {}})
                 if stage == "T01":
                     self.budget.calls += 1
-                    return json.dumps({"response": "Continue with the inherited model"})
+                    turns = self.prompts.setdefault(stage, [])
+                    turns.append(messages)
+                    if len(turns) == 1:
+                        return write_predictor(1)
+                    if len(turns) == 2:
+                        return json.dumps({"tool_name": "evaluate", "tool_input": {}})
+                    return json.dumps({"response": "Tested an improvement"})
                 return super().complete(messages, kind, identity, remaining, **kwargs)
 
         # Less than one second triggers the scheduler's startup deadline before a checkout exists.
@@ -500,7 +640,7 @@ class WorkflowTests(unittest.TestCase):
                 result, records, events = self.run_fixture(2, Loop)
                 self.assertEqual(result["status"], "completed", result.get("error"))
                 self.assertEqual(result["fallback_count"], 1)
-                self.assertEqual(records["T01"]["start"]["artifact"], "T00-A0")
+                self.assertEqual(records["T01"]["start"]["artifact"], "T00-A1")
                 self.assertEqual(sum(e.get("run_id") == "M00" and e["event"] == "agent_llm"
                                      for e in events), calls)
 

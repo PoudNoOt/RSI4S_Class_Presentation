@@ -51,7 +51,11 @@ API 密钥、组织方私有标签和共享记忆数据库由宿主管理。CPU 
 
 正式实验的 T00 启动时，宿主按区域数量分层，用固定种子 0 将 D0 的 557 条记录划为 457 条训练、100 条验证。宿主把 [Demo 回归模型](example/T00.py) 写入本轮工作区的 `model.py`，在首次调用大模型前完成正式训练和验证。初始快照为 `T00-A0`，来源标记为 `baseline_source=example_initial`。Task 从 `baseline.initial_evaluation` 读取本次评分或错误。
 
-Task 可以直接编辑工作区，也可用 `write_model` 提交完整 Python 源码。它可以重写特征提取、训练逻辑、回归器和预测函数，修改后调用 `evaluate` 验证。每次评测单独保存快照，Meta 可选择已验证的版本交给下一轮。首次有效评分后才能申请或获取新标签。
+Task 可以直接编辑工作区，也可用 `write_model` 提交完整 Python 源码。它可以重写特征提取、训练逻辑、回归器和预测函数。每次评测单独保存快照，Meta 可选择已验证的版本交给下一轮。
+
+**每轮 Task 都要主动调用 `evaluate`**，包括保留 Demo 的 T00。后续 Task 先执行 Meta 策略，再评测当前模型和验证集。宿主在结束或申请标签时核对评测记录。若上次评测后修改了模型或验证集，Task 需要重新评测。达到重试上限时，宿主保留已有快照，记录失败并交给下一轮处理。
+
+宿主按 `plan_next.action` 检查执行证据。特征和模型策略要求 Python 语法树发生变化，空行、缩进格式和注释变化不计入。选样策略要求训练集变化，组合策略要求模型和训练集都变化。验证和修复可以主动复测已有模型。程序核对可观察的变更，具体科研意图由 Meta 对照实际代码和结果判断。
 
 训练光谱以 JSON 列表读入。用布尔掩码筛选波段前，先将波长和强度都转换为 NumPy 数组。Task 使用 `evaluate` 验证训练流程。
 
@@ -70,7 +74,7 @@ T00 写模型或评测累计失败两次、达到重试上限或遇到可恢复�
 | Run Memory Bank | Meta 总结每轮实测结果，宿主核对分数、产物、成本和父版本。下一轮 Task 直接读取最近一条记忆和新策略 | 本次 `Run` 目录下的 `run_memory.sqlite` |
 | Shared Task Memory Bank | 启动时固定共享版本，实验结束后筛选并发布。单次结果为候选，多次独立验证后可标为已验证 | `~/.local/share/mat05-starter/memory/MAT_05.sqlite` |
 
-Meta 先使用 `write_run_memory` 总结上一轮，读回最近一条及最多两条历史经验，再查看最多三条共享经验。随后用 `plan_next` 提交建议、预期变化、采纳的经验和依据。Task 收到上一轮完整记忆及这条策略。M-final 在 `finish_experiment` 中提交末轮总结，宿主在选模完成后保存。两个库各有独立的三条上限。
+Meta 先使用 `write_run_memory` 总结上一轮，读回最近一条及最多两条历史经验，再查看最多三条共享经验。随后用 `plan_next` 提交建议、预期变化、采纳的经验和依据。空的 `shared_memory_id` 等同于省略，非空 ID 必须来自本次检索。Task 收到上一轮完整记忆及这条策略。M-final 在 `finish_experiment` 中提交末轮总结，宿主在选模完成后保存。两个库各有独立的三条上限。
 
 实验内库保留首个有效基线、同条件最优记录、误差变化至少 5% 的尝试和异常案例。其他轮次仍可在下一轮交接时读取。共享库另外核对证据和复用条件，按科研问题、起始条件和实际改动合并。原始运行记录和各轮记忆在 `records/` 与 `memory_records/`，读写和决策记录在 `events.jsonl`，启动快照及发布版本在 `memory.json`。
 
@@ -108,7 +112,8 @@ M00.patch 保留历史原文，其中的 115.07 是修正体积前的记录。�
 
 - `summary.json` 的 `failure_records` 汇总出错阶段、简要原因和后续修复方案。`recovered_rounds` 统计收到修复方案后正常完成并取得有效评分的轮次。原失败轮次仍列在 `incomplete_rounds`。用 `research_status` 和 `attempted_task_runs` 判断调度是否走到末轮。
 - `summary.json` 的 `valid_rounds` 统计有合格评分的轮次，`autonomous_rounds` 统计正常完成且本轮 Task 和前置 Meta 均未使用兜底的轮次。`fallback_count` 统计兜底阶段数，`fallback_stages` 记录阶段、来源和原因。
-- `summary.json` 的 `task_rounds` 列出每轮有效模型。只有每轮正常结束且各有至少一个验证通过的模型、Meta 完成有效选模、运行无错误，才以 `completed` 和退出码 0 结束。即使保留了早期模型，后续轮次没有有效分数仍会报告未完成。
+- `summary.json` 的 `active_evaluation_rounds` 统计最新一次评测由 Task 主动发起且通过验证的轮次。每轮的 `task_execution` 记录策略类型、父产物、评测产物、模型和数据变化。只有各轮通过执行检查、Meta 完成有效选模且运行无错误时，才以 `completed` 和退出码 0 结束。
+- `reused_model_rounds` 和 `reused_model_count` 单独记录沿用父模型的轮次和数量。对应事件为 `model_reused`。模型和数据均相同时，保留评分供复核，跳过改善率和共享经验统计。
 - `pool_audit.json` 记录 D0 和 Q 的样本与分组交集。各次拟合前在 `sessions/T*/attempts/*/replay/membership_audit.json` 记录实际训练集和验证集的交集。重复样本、缺失标识或跨集合重叠会阻止拟合。自动复用时沿用原审核结果。审计仅覆盖主机拟合输入，无法排除研究期间基于验证反馈的调参。
 - `versions/` 记录代码修改，`sessions/` 记录各轮工具调用、模型与评分。请勿将运行目录、凭据或数据一起打包。
 

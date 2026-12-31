@@ -154,6 +154,17 @@ class MemoryTests(unittest.TestCase):
         self.assertTrue(self.step(pinned, 0, 100)[SHARED_NAME]["matches"])
         self.assertFalse(pinned.can_publish)
 
+    def test_blank_shared_memory_id_is_optional(self):
+        memory = self.start("blank")
+        memory.observe_task(task(0, 100))
+        memory.write_round(note(0), "M00")
+        for empty in ("", " \t ", None):
+            decision = memory.plan(dict(plan(), shared_memory_id=empty))
+            self.assertEqual(decision["memory_id"], memory.latest)
+            self.assertNotIn("shared_memory_id", decision)
+        with self.assertRaisesRegex(ValueError, "Shared Task"):
+            memory.plan(dict(plan(), shared_memory_id="shared:invented"))
+
     def test_metadata_is_checked_and_baseline_is_not_shared(self):
         memory = self.start("baseline")
         memory.observe_task(task(0, 100))

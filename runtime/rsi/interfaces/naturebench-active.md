@@ -24,6 +24,9 @@ acquired role='train' members for fitting and acquired role='val' members for
 validation. Label local evaluations with their actual membership.
 
 T00 starts with a scored, editable copy of the demo regression program.
+Each Task must execute the current strategy and call evaluate on the current model
+and validation cohort before finishing or requesting labels. The initial demo
+score is a reference point. Call evaluate again after any model or cohort change.
 Use write_model with one string per source line or edit the workspace directly to save a self-contained
 `model.py` defining `fit(task, records)` and
 `predict(model, records)`. The host `evaluate` operation fits it on ALL acquired

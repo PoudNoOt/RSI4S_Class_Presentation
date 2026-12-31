@@ -53,6 +53,13 @@ on every model request; call get_time with no arguments to query them yourself. 
 for successor validation and later Agents. Follow this session's submission instructions.
 Preserve budget awareness in evolved Agents.
 
+Check task_execution for the actual action, active evaluation and model reuse.
+Give the next Task a concrete change it can implement and verify with evaluate.
+For labels, acquire new training labels before planning. For combined, change
+both the model and training set. Choose validation for a deliberate recheck.
+The scientific model is in the selected artifact workspace listed in history.json.
+Read that model.py at its listed path. The development repo contains Agent code.
+
 Focus this stage on diagnosing feedback, choosing annotations and improving the
 successor Agent. Choose the extent of changes and when to publish within
 the shared remaining_solve_seconds reported by host_budget. Keep the explicit

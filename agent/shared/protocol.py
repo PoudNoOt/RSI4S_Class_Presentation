@@ -186,8 +186,11 @@ def dispatch(action, tool_infos):
     # Older Agent versions supplied IDs which the host now binds from its own records.
     if name == 'write_run_memory':
         arguments.pop('artifact', None)
-    if name == 'plan_next' and 'memory_id' in arguments:
-        legacy_id = arguments.pop('memory_id')
+    if name == 'plan_next':
+        shared_id = arguments.get('shared_memory_id')
+        if isinstance(shared_id, str) and not shared_id.strip():
+            arguments.pop('shared_memory_id')
+        legacy_id = arguments.pop('memory_id', None)
         if isinstance(legacy_id, str) and legacy_id.startswith('shared:'):
             arguments.setdefault('shared_memory_id', legacy_id)
     missing = set(schema.get('required', [])) - arguments.keys()

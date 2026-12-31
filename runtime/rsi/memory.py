@@ -35,7 +35,8 @@ def _observation(evaluation, artifact, data_version, scorer, budget):
                 and evaluation.get("inference_verification", {}).get("source_files_sha256") == digest(files))
     scope = digest([data_version, scorer, METRIC, cohort, budget]) if verified else None
     return {"artifact": artifact.get("id"), "attempt": evaluation.get("attempt"),
-            "model_hash": model_hash, "train_size": audit.get("fitting_records"),
+            "model_hash": model_hash, "model_fingerprint": evaluation.get("model_fingerprint"),
+            "automatic": evaluation.get("automatic", False), "train_size": audit.get("fitting_records"),
             "training_hash": audit.get("authorized_training_sha256"), "validation": cohort,
             "scope": scope, "data_version": data_version, "scorer": scorer,
             "score": value if verified else None, "reused": bool(evaluation.get("reused")),
@@ -132,19 +133,25 @@ class ExperimentMemory:
         start.update(artifact=parent_id, data_version=self.data_version, scorer=self.scorer)
         noise = historical_noise(parent, self.observations.values())
         attempts = []
+        execution = task.get("task_execution", {})
         for evaluation in task["evaluations"]:
             artifact = artifacts.get(evaluation.get("artifact"), {})
             item = _observation(evaluation, artifact, self.data_version, self.scorer, self.budget)
             expected = self.decision["expected"] if self.decision else "unknown"
+            unchanged = (item.get("model_fingerprint") and item["model_fingerprint"] == start.get("model_fingerprint")
+                         and item["training_hash"] == start.get("training_hash") and item["validation"] == start.get("validation"))
             item.update(compare(parent, item, expected, noise))
+            if unchanged:
+                item.update(improvement_pct=None, flags=[], opposite=False, hypothesis_status="unknown")
             if item["score"] is not None:
                 if not self.baseline:
                     self.baseline = item["artifact"]
                     item["flags"].append("baseline")
                 scope, value = item["scope"], item["score"]
-                if scope in self.best and value < self.best[scope]:
-                    item["flags"].append("best")
-                self.best[scope] = min(value, self.best.get(scope, value))
+                if not unchanged:
+                    if scope in self.best and value < self.best[scope]:
+                        item["flags"].append("best")
+                    self.best[scope] = min(value, self.best.get(scope, value))
             elif item["error"] and item["model_hash"] and not item["reused"]:
                 signature = (item["model_hash"], parent_id, error_key(item["error"]))
                 if signature in self.errors and signature not in self.reproduced:
@@ -164,6 +171,7 @@ class ExperimentMemory:
                         "decision": self.decision, "start": start, "attempts": attempts,
                         "handoff_artifact": (task.get("handoff") or {}).get("artifact"),
                         "baseline_source": task.get("baseline_source"),
+                        "task_execution": execution,
                         "fallback": task.get("fallback"),
                         "cost": _cost(task), "budget": self.budget,
                         "remaining_seconds": self.evaluation.remaining(),
@@ -226,8 +234,10 @@ class ExperimentMemory:
         parent = start.get("model_hash")
         decision = self.pending["decision"] or {}
         labels = decision.get("labels_added", 0)
-        model_changed = bool(parent and result["model_hash"] != parent)
+        execution = self.pending.get("task_execution") or {}
+        model_changed = bool(parent and result["model_hash"] != parent and not execution.get("model_reused"))
         change = {"model_change": [parent, result["model_hash"]], "labels_added": labels,
+                  "model_reused": execution.get("model_reused", False),
                   "task_version": self.pending["task_version"], "agent_changes": decision.get("agent_changes", []),
                   "combined": bool(labels and model_changed)}
         flags = sorted({flag for attempt in attempts for flag in attempt["flags"]})
@@ -235,6 +245,8 @@ class ExperimentMemory:
                         and (result["score"] is not None and result["comparable"]
                              or "reproducible_failure" in result["flags"]))
         if labels and not note.get("selection"):
+            verified = False
+        if execution and not execution["strategy_executed"]:
             verified = False
         if result["score"] is not None and result.get("training_hash") != start.get("training_hash") and not labels:
             verified = False
@@ -312,7 +324,9 @@ class ExperimentMemory:
                 raise ValueError("Use action=repair and expected=unknown for the failed round")
         shared_ids = {item["id"] for item in self.retrieved}
         shared_id = fields.pop("shared_memory_id", None)
-        if shared_id is not None and shared_id not in shared_ids:
+        if isinstance(shared_id, str):
+            shared_id = shared_id.strip() or None
+        if shared_id is not None and (not isinstance(shared_id, str) or shared_id not in shared_ids):
             raise ValueError("Use a returned Shared Task Memory Bank ID or omit shared_memory_id")
         if fields.get("memory_id") in (None, "none"):
             fields["memory_id"] = shared_id or recent["id"]

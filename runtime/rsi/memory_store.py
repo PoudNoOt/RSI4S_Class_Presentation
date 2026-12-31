@@ -137,6 +137,10 @@ class SharedTaskMemoryBank:
                 scope, score = result["scope"], result["score"]
                 if score is None or result["reused"]:
                     continue
+                execution = record.get("task_execution") or {}
+                if (execution.get("model_reused") and not execution["training_changed"]
+                        and not execution["validation_changed"] and record["stage"] != "T00"):
+                    continue
                 db.execute("INSERT INTO scores VALUES (?,?,?,?)", (record["id"], scope, version, score))
                 if score < best.get(scope, float("inf")):
                     best[scope] = score

@@ -43,7 +43,7 @@ Meta 负责总结和写入实验内记忆。程序核对真实记录、计算指
 
 | 阶段 | 行为 |
 |---|---|
-| T00 | 宿主先评测 Demo 回归模型，Task 可改写工作区中的模型并再次评测。程序保留所有尝试，首个有效评分作为基线 |
+| T00 | 宿主先评测 Demo 回归模型，Task 可改写工作区中的模型，并须主动调用 `evaluate`。程序保留所有尝试，首个有效评分作为基线 |
 | **M00** | Meta 总结 T00，保存最近一轮记忆并判断是否入库。读取 T00 记忆后检索共享经验，提出改进策略交给 T01 |
 | **T01** | Task 读取 T00 记忆和 M00 的策略，执行实验，返回实际做了什么、结果如何、花了多少成本 |
 | **M01** | Meta 对照 M00 的建议与 T01 的实测结果，写入 T01 记忆。程序核对并保存，按第 4 节判断是否入库。Meta 先读 T01 完整记忆，再检索共享经验，提出下一轮策略。程序向 T02 传递记忆 ID 和 M01 的策略 |
@@ -51,6 +51,8 @@ Meta 负责总结和写入实验内记忆。程序核对真实记录、计算指
 | M-final | Meta 总结末轮实际结果并完成选模。程序保存末轮记忆，再执行任务共享库的筛选与发布 |
 
 **T02 启动前，T01 的记忆必须已保存且可读。** M01 的策略描述下一步做什么，T01 的记忆提供上一步的证据。Task 通过读取接口获取原记录。M01 对 M00 判断的修正写在 T01 的记录中，保留原始判断。
+
+**策略执行与模型沿用**。每轮的 `task_execution` 记录宿主核对的动作类型、主动评测、代码和训练及验证样本变化。沿用旧模型时，`execution.model_reused` 为真。若数据也相同，仍记录实测评分和成本，改善率留空。若新增标签改变了训练集，允许按原规则比较选样效果。`reused` 表示复用已有评测结果，`model_reused` 表示本轮沿用模型代码。
 
 **失败后的交接**。如果 T01 没有有效评分或异常结束，宿主在 `records/T01.json` 中记录 `failure_report`，包括失败操作、简要原因、评测产物和相同错误出现次数。M01 直接用 `plan_next` 提交修复依据和执行步骤，宿主将事实记录写入实验内库，并自动关联修复策略。M01 提交失败时由宿主提供修复步骤，来源标记为 `host_fallback`。T02 用 `evaluate` 复核，结果写入 `events.jsonl` 的 `repair_result` 和 `summary.json`。没有评分的尝试保留空值。
 
@@ -156,7 +158,7 @@ MAT_05 使用 `sunset_1` 的 MSE × 1000，越小越好。令上一版误差为 
 
 宿主管理两个 SQLite 数据库。实验内库在本次运行目录的 `run_memory.sqlite` 中，普通用户的任务共享库默认位于 `~/.local/share/mat05-starter/memory/MAT_05.sqlite`。原有 root 启动方式继续使用 `/opt/mat05-starter/memory/MAT_05.sqlite`。每轮完整记录另存为 `memory_records/Txx.json`，供复核和发布时筛选。实验内库淘汰未达门槛的旧记录后，历史审计文件仍保留。运行参数见[仓库说明](../README.md)。
 
-- [Meta 工具定义](../agent/shared/toolkit/memory.py) 提供 `write_run_memory` 和 `plan_next`。检索问题 `next_problem` 默认为本轮的 `problem`。宿主将下一轮策略自动关联到最近一条实验内记忆。采纳共享经验时，Meta 可传入本次检索返回的 `shared_memory_id`。
+- [Meta 工具定义](../agent/shared/toolkit/memory.py) 提供 `write_run_memory` 和 `plan_next`。检索问题 `next_problem` 默认为本轮的 `problem`。宿主将下一轮策略自动关联到最近一条实验内记忆。采纳共享经验时，Meta 可传入本次检索返回的 `shared_memory_id`。空字符串或纯空白按省略处理。
 - [运行器](../runtime/rsi/runtime.py) 在 Task 启动前按记忆 ID 从实验内库读取上一轮记录，连同新策略传入 [Task 入口](../agent/task/entry.py)。Task 的首条请求直接包含两者。
 - [记忆协调器](../runtime/rsi/memory.py) 汇总真实评估和预算记录，[筛选规则](../runtime/rsi/memory_policy.py) 负责比较和排序，[存储模块](../runtime/rsi/memory_store.py) 负责快照、发布与版本管理。
 - [调度程序](../runtime/rsi/harness.py) 在开始时固定共享快照，结束时写入 `memory.json`。做对照时可用 `--memory-mode off`、`--memory-mode run` 和 `--memory-snapshot N`。关闭双库后原框架的历史工具仍可用，因此这组测量的是原框架历史基线。

@@ -48,20 +48,31 @@ def summarize_rounds(runs, requested, eligible, review, fallbacks=None):
                   if e.get('valid_primary_score') and e.get('artifact') in eligible]
         state = run.get('status', 'not_started')
         reason = run.get('error')
+        execution = run.get('task_execution', {})
+        active = execution.get('active_evaluation', False) and execution.get('artifact') in scores
+        executed = active and execution.get('strategy_executed', False)
+        if run and not executed:
+            reason = reason or execution.get('error') or 'Task did not complete the planned evaluation'
         if not scores:
             reason = reason or next((e['error'] for e in reversed(run.get('evaluations', []))
                                      if e.get('error')), 'No eligible validation score')
         prior_meta = f'M{index-1:02d}' if index else None
         used_fallback = name in fallbacks or prior_meta in fallbacks
         rounds.append(dict(run_id=name, session_status=state, valid_artifacts=scores,
-                           passed=state == 'finished' and bool(scores), error=reason,
+                           passed=state == 'finished' and executed, error=reason,
+                           active_evaluation=active, strategy_executed=executed,
+                           model_reused=execution.get('model_reused', False),
+                           task_execution=execution,
                            baseline_source=run.get('baseline_source'), used_fallback=used_fallback))
     decision = review.get('decision') or {}
     selected = decision.get('artifact')
     selection_ok = (review.get('status') == 'finished' and
                     any(selected in row['valid_artifacts'] for row in rounds))
     missing = [row['run_id'] for row in rounds if not row['passed']]
+    reused = [row['run_id'] for row in rounds if row['model_reused']]
     return dict(task_rounds=rounds, completed_task_runs=sum(row['passed'] for row in rounds),
+                active_evaluation_rounds=sum(row['active_evaluation'] for row in rounds),
+                reused_model_rounds=reused, reused_model_count=len(reused),
                 autonomous_rounds=sum(row['passed'] and not row['used_fallback'] for row in rounds),
                 fallback_count=len(fallbacks), fallback_stages=fallbacks,
                 valid_rounds=sum(bool(row['valid_artifacts']) for row in rounds),
@@ -203,8 +214,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                 failure_records.append(task_run['failure_report'])
             if repair_plan:
                 repair_plan['next_task'] = task_run['run_id']
-                repair_plan['verified'] = (task_run['status'] == 'finished' and not task_run.get('fallback')
-                                           and any(e.get('valid_primary_score') for e in task_run['evaluations']))
+                repair_plan['verified'] = task_run['task_execution']['strategy_executed']
                 journal.add('repair_result', **repair_plan)
                 repair_plan = None
             if task_run.get('fallback'):
@@ -264,6 +274,9 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
             if 'task' not in submitted:
                 raise RuntimeError('Meta did not submit the required Task successor: ' + str(meta_run['error'] or meta_run['status']))
             task, artifact_parent = submitted['task']['version'], submitted['task']['artifact_parent']
+            if not memory:
+                context['strategy'] = dict(stage=meta_run['run_id'], action='repair' if repair_plan else 'other',
+                                           strategy=meta_run.get('summary'))
             if submitted['task'].get('decision') == 'retain':
                 journal.add('task_retained', version=task, after_run=meta_run['run_id'],
                             reason=submitted['task'].get('reason', ''),
@@ -383,7 +396,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                 summary['status'] = 'incomplete'
                 reasons = []
                 if summary['incomplete_rounds']:
-                    reasons.append('Missing successful scored rounds: ' + ', '.join(summary['incomplete_rounds']))
+                    reasons.append('Missing completed Task evaluations or strategy evidence: ' + ', '.join(summary['incomplete_rounds']))
                 if not summary['selection_valid']:
                     reasons.append('Missing verified final selection')
                 summary['error'] = '. '.join(reasons)

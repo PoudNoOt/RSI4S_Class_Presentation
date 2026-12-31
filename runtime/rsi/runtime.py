@@ -25,6 +25,7 @@ from rsi.sandbox import Sandbox, assert_plain_tree
 from rsi.schedule import (META_STAGE_CALLS, META_STAGE_SECONDS, TASK_STAGE_CALLS, TASK_STAGE_SECONDS,
                           stage_timing, research_budget, meta_selection_seconds)
 from rsi.store import hashes, read_text, safe_path, seal
+from rsi.strategy import execution_evidence
 from benchmarks.evidence import TASK_OPS as TASK_EVIDENCE_OPS, META_OPS as META_EVIDENCE_OPS, OPS as ALL_EVIDENCE_OPS
 
 HISTORY = {'list_history', 'read_record', 'read_version', 'read_artifact'}
@@ -389,6 +390,8 @@ class Session:
         baseline_source = None
         memory_retry = False
         failures = StageFailures(kind, baseline=run_id == 'T00')
+        reference = None
+        action = 'baseline' if run_id == 'T00' else 'other'
 
         def snapshot(deadline):
             attempt = base / 'attempts' / f'{len(artifacts):04d}'
@@ -399,20 +402,12 @@ class Session:
             write_json(attempt / 'artifact.json', artifact)
             return attempt, artifact
 
-        def evaluate(*, automatic=False, source='task_generated'):
+        def evaluate(*, source='task_generated'):
             nonlocal dirty, baseline_source
             deadline = time.monotonic() + self.evaluation_remaining()
-            files = run_io('hashes', deadline, source=str(workspace))
             cohort = None
             if hasattr(self.evaluation, 'evidence'):
                 cohort = self.evaluation.validation_cohort(deadline=deadline)
-            if (automatic and evaluations and files == artifacts[-1]['files']
-                    and cohort == evaluations[-1].get('validation_cohort')
-                    and (not evaluations[-1]['valid_primary_score'] or not hasattr(self.evaluation, 'reuse_evaluation'))):
-                dirty = False
-                self.journal.add('evaluation_reused', run_id=run_id, artifact=artifacts[-1]['id'],
-                                 reason='Identical workspace and validation membership')
-                return dict(evaluations[-1], reused=True)
             attempt, artifact = snapshot(deadline)
             try:
                 history = self.store.records()
@@ -420,24 +415,16 @@ class Session:
                 if hasattr(self.evaluation, 'record_execution'):
                     self.evaluation.record_execution(
                         dict(run_id=run_id, artifact_parent=artifact_parent, trace=trace), history)
-                feedback = None
-                if automatic and evaluations and hasattr(self.evaluation, 'reuse_evaluation'):
-                    feedback = self.evaluation.reuse_evaluation(
-                        attempt, evaluations[-1], deadline=time.monotonic()+self.evaluation_remaining())
-                if feedback is None:
-                    feedback = self.evaluation.evaluate(attempt, timeout=self.evaluation_remaining())
-                else:
-                    self.journal.add('evaluation_reused', run_id=run_id, artifact=artifact['id'],
-                                     reason='Automatic handoff with identical verified scientific inputs',
-                                     source_artifact=evaluations[-1].get('artifact'))
+                feedback = self.evaluation.evaluate(attempt, timeout=self.evaluation_remaining())
+                feedback['model_fingerprint'] = run_io('model_fingerprint', deadline, source=artifact['workspace'])
             except Exception as exc:
                 feedback = {'error': f'{type(exc).__name__}: {exc}', 'validation_cohort': cohort}
             feedback.update({'artifact': artifact['id'], 'task_version': identity, 'meta_version': meta_version,
-                             'automatic': automatic or source in ('example_initial', 'example_fallback'),
+                             'automatic': source in ('example_initial', 'example_fallback'),
                              'snapshot': str(attempt), 'valid_primary_score': valid_score(feedback, self.evaluation.state.primary_table)})
             if run_id == 'T00':
                 if (source == 'task_generated' and evaluations
-                        and files.get('model.py') == artifacts[0]['files'].get('model.py')):
+                        and artifact['files'].get('model.py') == artifacts[0]['files'].get('model.py')):
                     source = evaluations[0]['baseline_source']
                 feedback['baseline_source'] = source
                 if not self.has_baseline:
@@ -451,6 +438,22 @@ class Session:
             self.journal.add('evaluation', run_id=run_id, **feedback)
             dirty = False
             return feedback
+
+        def require_task_evaluation():
+            """A final answer or a label handoff must refer to the latest evaluated model."""
+            nonlocal dirty
+            last = evaluations[-1] if evaluations else None
+            evidence = execution_evidence(action, reference, last)
+            if evidence['error']:
+                raise ValueError(evidence['error'])
+            if dirty:
+                deadline = time.monotonic() + self.remaining()
+                files = run_io('hashes', deadline, source=str(workspace))
+                if files.get('model.py') != artifacts[-1]['files'].get('model.py'):
+                    raise ValueError('model.py changed after evaluation. Call evaluate on the current version.')
+                if self.evaluation.validation_cohort(deadline=deadline) != last['validation_cohort']:
+                    raise ValueError('The validation cohort changed after evaluation. Call evaluate again.')
+                dirty = False
 
         def evaluate_example(source, reason=None):
             from benchmarks.naturebench_active.baseline import example_source
@@ -535,8 +538,12 @@ class Session:
                                 attribution=dict(run_id=run_id, agent_kind=kind, phase=phase),
                                 mutable_source=kind == 'task')
             if kind == 'task':
+                strategy = (context.get('memory', {}).get('strategy') or context.get('strategy') or {})
+                action = strategy.get('action', action)
                 if artifact_parent:
                     artifact = self.store.artifact(artifact_parent, deadline=time.monotonic()+self.remaining())
+                    reference = next((e for r in self.store.records() for e in r.get('evaluations', [])
+                                      if e['artifact'] == artifact_parent), None)
                     self.check_start_time(kind)
                     run_io('copy', time.monotonic()+self.remaining(), source=artifact['workspace'], target=str(workspace))
                 else:
@@ -555,6 +562,7 @@ class Session:
                     initial = evaluate_example('example_initial')
                     failures.observe('evaluate', initial)
                     context['baseline']['initial_evaluation'] = evaluation_view(initial)
+                    reference = initial
             else:
                 if hasattr(self.evaluation, 'evidence') and not self.distillation:
                     _, candidates = self.evaluation.selection_candidates(self.store.records())
@@ -672,9 +680,7 @@ class Session:
                     response = {'error': 'Call write_run_memory before applying a new strategy.'}
                 elif op == 'select_validation' and run_id == 'T00':
                     response = {'error': 'T00 validation is already registered. Keep the baseline cohort and call evaluate.'}
-                elif ((op == 'query_labels' and context.get('failure_report', {}).get('needs_repair'))
-                      or (op == 'request_labels' and context.get('repair_plan')
-                          and not any(e.get('valid_primary_score') for e in evaluations))):
+                elif op == 'query_labels' and context.get('failure_report', {}).get('needs_repair'):
                     response = {'error': 'Repair the failed Task and obtain a valid evaluation before acquiring labels.'}
                 elif op in ('request_labels', 'query_labels') and not self.has_baseline:
                     response = {'error': 'A valid baseline is required before requesting or acquiring labels. '
@@ -791,6 +797,8 @@ class Session:
                         elif op in ALL_EVIDENCE_OPS:
                             if not hasattr(self.evaluation,'evidence'):
                                 raise ValueError('Evidence tools are available only for active-label tasks')
+                            if op == 'request_labels':
+                                require_task_evaluation()
                             ids = request.get('sample_ids')
                             if request.get('sample_ids_file'):
                                 if ids is not None:
@@ -799,6 +807,8 @@ class Session:
                                 ids = path.read_text().splitlines()
                             response = self.evaluation.evidence_dispatch(op, {**request, 'sample_ids': ids},
                                 kind, run_id, self.remaining(), tool_call=self.tool_calls)
+                            if op == 'select_validation' and not response.get('error'):
+                                dirty = True
                             if (kind == 'task' and op == 'request_labels'
                                     and response.get('status') == 'pending_meta_decision'
                                     and not response.get('error')):
@@ -882,7 +892,9 @@ class Session:
                                 experiment_finished = True
                                 status, summary = 'finished', request['reason']
                         elif op == 'finish':
-                            if kind == 'meta' and context.get('final_selection_only'):
+                            if kind == 'task':
+                                require_task_evaluation()
+                            elif context.get('final_selection_only'):
                                 if (not getattr(self.evaluation, 'meta_selection', None)
                                         and not self.finish_without_submission(request.get('summary'), identity, run_id, phase)):
                                     raise ValueError('Select a validated artifact before finishing final review')
@@ -993,10 +1005,6 @@ class Session:
                     elif (run_id == 'T00' and not self.has_baseline and self.remaining() > 0
                           and (status in ('finished', 'retry_limit', 'call_allocation')
                                or (status == 'api_error' and failure['retryable']))):
-                        if dirty and not failures.needs_example and (workspace / 'model.py').is_file():
-                            feedback = evaluate(automatic=True)
-                            if not feedback.get('reused'):
-                                failures.observe('evaluate', feedback)
                         stalled = status in ('retry_limit', 'api_error')
                         if not self.has_baseline and (failures.needs_example or stalled) and self.remaining() > 0:
                             reason = error or (evaluations[-1].get('error') if evaluations else None) or 'No valid baseline'
@@ -1007,14 +1015,10 @@ class Session:
                             summary = ('The host evaluated the example baseline after: ' + reason)
                         elif not self.has_baseline:
                             error = error or (evaluations[-1].get('error') if evaluations else None) or 'No valid baseline'
-                    elif dirty and handoff is None and status != 'interrupted' and self.remaining() > 0:
-                        evaluate(automatic=True)
                     elif dirty:
-                        # Preserve the live workspace for diagnosis; never perform an
-                        # unbounded copy after research time has expired. Earlier
-                        # validated immutable artifacts remain eligible for Meta.
+                        # An unfinished workspace cannot supply a new score at handoff.
                         self.journal.add('terminal_snapshot_skipped', run_id=run_id,
-                                         workspace=str(workspace), reason='No research time remaining')
+                                         workspace=str(workspace), reason='No current Task evaluation')
                 except HostIODeadline as exc:
                     status, error, failure = self.io_failure(exc)
                 except Exception as exc:
@@ -1049,6 +1053,13 @@ class Session:
                       'session_info': self.session_info,
                       'tool_calls': self.tool_calls, 'max_tool_calls': None,
                       'api_calls': calls, 'wall_seconds': time.monotonic() - begin}
+            if kind == 'task':
+                execution = execution_evidence(action, reference, evaluations[-1] if evaluations else None)
+                execution['strategy_executed'] = execution['strategy_executed'] and status == 'finished'
+                record['task_execution'] = execution
+                self.journal.add('task_execution', run_id=run_id, **execution)
+                if execution['model_reused'] and run_id != 'T00':
+                    self.journal.add('model_reused', run_id=run_id, **execution)
             if not self.post_research:
                 report = failure_report(record)
                 if report:

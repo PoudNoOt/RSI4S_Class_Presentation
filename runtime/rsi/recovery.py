@@ -13,13 +13,18 @@ def failure_report(record):
     task = record['kind'] == 'task'
     status = record['status']
     fallback = record.get('fallback') or {}
-    needs_repair = task and (not scored or status != 'finished')
+    execution = record.get('task_execution', {})
+    needs_repair = task and (not scored or status != 'finished' or not execution.get('strategy_executed', True))
     if not needs_repair and not failed and not fallback and status == 'finished':
         return None
     failure = record.get('failure') or {}
     last = failed[-1] if failed else {}
     operation = failure.get('operation') or ('evaluate' if failed else record['kind'])
-    message = record.get('error') or last.get('error') or fallback.get('reason')
+    message = record.get('error') or last.get('error') or fallback.get('reason') or execution.get('error')
+    if task and status == 'retry_limit' and record['trace']:
+        event = record['trace'][-1]
+        if event['request']['op'] in ('finish', 'request_labels') and event['response'].get('error'):
+            operation, message = event['request']['op'], event['response']['error']
     if not message:
         for event in reversed(record['trace']):
             result = event['response']
@@ -50,6 +55,8 @@ def repair_hint(operation, error, kind):
                 'For a missing baseline use action="repair" and expected="unknown".')
     if operation == 'select_validation':
         return 'Use acquired sample IDs from samples.sqlite. The T00 validation set is already registered.'
+    if kind == 'task' and operation in ('finish', 'request_labels'):
+        return 'Follow the current Meta strategy and call evaluate before handing off. Check the error above.'
     if operation == 'evaluate' and MASK_ERROR in error:
         return ('The spectrum fields are JSON lists. Convert both xs and ys with np.asarray(..., dtype=float) '
                 'before using ys[(np.abs(xs) > 300) & (np.abs(xs) < 450)]. '

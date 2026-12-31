@@ -22,7 +22,7 @@ def describe(context=None):
             'source_lines': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['source_lines']},
     }, {
         'name': 'evaluate',
-        'description': 'Fit saved model.py on acquired training records and evaluate unlabeled validation inputs in isolation. Returns the score, membership audit and a fitted artifact for Meta selection. Does not end the Task stage.',
+        'description': 'Required each round after executing the current strategy. Fit model.py on acquired training records and validate on unlabeled inputs. Returns the score, audit and artifact. Call again after a change to model.py or the validation cohort.',
         'input_schema': {'type': 'object', 'properties': {}, 'required': []},
     }] + evidence
 
