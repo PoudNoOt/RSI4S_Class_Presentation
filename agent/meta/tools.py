@@ -42,6 +42,7 @@ def history_tools():
 
 def describe(context=None):
     context = context or {}
+    history = history_tools()
     evidence = evidence_tools('meta',context['annotation'].get('protocol')) if context.get('annotation') else []
     if context.get('final_selection_only'):
         if context.get('memory', {}).get('round_to_summarize'):
@@ -50,10 +51,12 @@ def describe(context=None):
                     tool['input_schema']['properties']['memory'] = final_note_schema()
                     tool['input_schema']['required'].append('memory')
                     tool['description'] += ' Include memory for the last Task. The host saves it after selection.'
-        return history_tools() + history_file_tools() + [read_result_info(), time_info()] + [t for t in evidence
+        return history + history_file_tools() + [read_result_info(), time_info()] + [t for t in evidence
             if t['name'] in ('select_final_artifact', 'finish_experiment')]
-    return memory_tools(context) + [bash_info(), editor_info(), read_result_info(), time_info()] + history_file_tools() + [t for t in evidence
-        if t['name'] not in ('select_final_artifact', 'finish_experiment')]
+    artifact_tools = [t for t in history if t['name'] == 'read_artifact']
+    return (memory_tools(context) + [bash_info(), editor_info(), read_result_info(), time_info()]
+            + artifact_tools + history_file_tools() + [t for t in evidence
+            if t['name'] not in ('select_final_artifact', 'finish_experiment')])
 
 
 def dispatch(action, context=None):

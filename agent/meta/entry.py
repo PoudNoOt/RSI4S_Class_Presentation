@@ -29,8 +29,12 @@ def step(state, context, response):
             if has_candidates and context.get('memory', {}).get('round_to_summarize'):
                 instruction += (' Include the last Task summary in finish_experiment.memory. Review the '
                                 'recorded result separately from the artifact you select. The host saves '
-                                'your note after the review.\nLast Task: ' +
+                                'your note after the review. Use model_diff and task_execution. '
+                                'If the code is unchanged, report only the observed recheck or data change. '
+                                'Do not claim a model improvement without a comparable score.\nLast Task: ' +
                                 json.dumps(context['memory']['round_to_summarize'], ensure_ascii=False))
+            elif context.get('task_feedback'):
+                instruction += '\nLast Task: ' + json.dumps(context['task_feedback'], ensure_ascii=False)
         else:
             prompt = 'distill_prompt.txt' if context.get('chain_distillation') else 'prompt.txt'
             template = Path(__file__).with_name(prompt).read_text()
@@ -40,7 +44,8 @@ def step(state, context, response):
             instruction = instruction.replace('{inputs}', json.dumps(inputs, ensure_ascii=False))
             if context.get('failure_report', {}).get('needs_repair'):
                 instruction += ('\nDiagnose the failure_report. Check the exact error, the last attempted change '
-                                'and any previous repair. Give the next Task a specific correction. '
+                                'and any previous repair. Preserve the original strategy and give the next Task '
+                                'a specific correction. '
                                 'The host will run it after submission. If the same failure recurred, change the approach. '
                                 'Retain a checked Task version or edit the checkout to prevent the failure.')
                 if context.get('memory'):

@@ -14,7 +14,12 @@ def step(state, context, response):
         if context.get('repair_plan'):
             inputs['repair_plan'] = context['repair_plan']
             instruction += ('\nStart with the repair_plan for the failed round. Check the inherited workspace, '
-                            'apply the proposed correction and report the edit and any remaining blocker.')
+                            'implement the original strategy together with the proposed correction, '
+                            'and report the edit and any remaining blocker.')
+        strategy = context.get('memory', {}).get('strategy') or context.get('strategy') or {}
+        if (context.get('repair_plan') or {}).get('original_action', strategy.get('action')) == 'features':
+            instruction += ('\nWhen the inherited model defines features, implement the feature change in '
+                            'that function or a dependency it uses. A regressor-only edit cannot satisfy this plan.')
         instruction = instruction.replace('{inputs}', json.dumps(inputs, ensure_ascii=False))
         if context.get('memory'):
             instruction += (' Read the previous round from the Run Memory Bank and the new Meta strategy '

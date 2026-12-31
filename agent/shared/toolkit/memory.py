@@ -9,7 +9,7 @@ ACTION = {"type": "string", "enum": ["features", "model", "labels", "validation"
 NOTE = {
     "problem": _text("Research question addressed in the completed round"),
     "action": ACTION,
-    "change": _text("Actual change relative to the parent, or baseline. Describe the full bundle of changes."),
+    "change": _text("Actual edits shown in model_diff and data changes shown in task_execution. State when the model is unchanged."),
     "model": _text("Scientific predictor and relevant settings. Use unknown if no model was saved."),
     "features": _text("Actual feature representation. Use unknown if no model was saved."),
     "finding": _text("What the measured evidence supports or contradicts, including limitations"),
@@ -47,7 +47,8 @@ def tools(context):
     return [
         {"name": "write_run_memory",
          "description": ("Summarize the completed Task in the Run Memory Bank before planning. "
-                         "Use task_trace and the host evaluation of the submitted artifact. "
+                         "Use model_diff, task_trace and the host evaluation of the submitted artifact. "
+                         "The host records unchanged code as a recheck, data change or failed edit. "
                          "Use host evidence, never include credentials, raw data or labels. "
                          "The host returns this round's full memory first. If shared memory is enabled, "
                          "it then returns up to three feasible experiences from the Shared Task Memory Bank."),

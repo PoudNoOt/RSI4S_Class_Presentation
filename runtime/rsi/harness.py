@@ -37,6 +37,13 @@ def task_context(data_dir):
             for name in ('README.md', 'data_description.md') if (problem / name).exists()}
 
 
+def task_feedback(run):
+    """The same host evidence is available to Meta when the memory banks are disabled."""
+    return dict(stage=run['run_id'], summary=run['summary'], task_trace=run['task_trace'],
+                task_execution=run['task_execution'], model_diff=run['model_diff'],
+                evaluations=[evaluation_view(e) for e in run['evaluations']])
+
+
 def summarize_rounds(runs, requested, eligible, review, fallbacks=None):
     """Session closure alone says nothing about score validity."""
     fallbacks = fallbacks or {}
@@ -213,9 +220,10 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
             runs.append(task_run)
             if task_run.get('failure_report'):
                 failure_records.append(task_run['failure_report'])
+            execution = task_run['task_execution']
+            previous_repair = repair_plan
             if repair_plan:
                 repair_plan['next_task'] = task_run['run_id']
-                execution = task_run['task_execution']
                 repair_plan['verified'] = execution['strategy_executed'] and execution['host_evaluation']
                 journal.add('repair_result', **repair_plan)
                 repair_plan = None
@@ -243,12 +251,12 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
             if data_handoff:
                 meta_context['task_handoff'] = task_run['handoff']
             if not memory:
-                meta_context['task_feedback'] = dict(
-                    stage=task_run['run_id'], summary=task_run['summary'], task_trace=task_run['task_trace'],
-                    task_execution=task_run['task_execution'],
-                    evaluations=[evaluation_view(e) for e in task_run['evaluations']])
+                meta_context['task_feedback'] = task_feedback(task_run)
             if task_run.get('failure_report'):
                 meta_context['failure_report'] = task_run['failure_report']
+            prior_plan = (memory.decision if memory else context.get('strategy')) or {}
+            if previous_repair:
+                meta_context['previous_repair'] = previous_repair
             meta_run = session.run('meta', meta, meta, f'M{index:02d}', meta_context,
                                   config.get('meta_calls'), allow_meta=allow_meta,
                                   session_info=session_context(config, 'meta', index,
@@ -263,9 +271,13 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
             report = task_run.get('failure_report') or {}
             if report.get('needs_repair') and 'task' in submitted:
                 decision = memory.decision if memory else None
+                original = previous_repair['original_strategy'] if previous_repair else prior_plan.get('strategy')
                 repair_plan = dict(stage=task_run['run_id'], meta=meta_run['run_id'],
                                    source='host_fallback' if meta_run.get('fallback') else 'meta',
                                    error=report['message'],
+                                   original_action=execution['required_action'],
+                                   original_parent=execution['original_parent'],
+                                   original_strategy=original,
                                    strategy=(decision or {}).get('strategy', meta_run.get('summary')))
                 report['repair'] = repair_plan
                 journal.add('repair_planned', **repair_plan)
@@ -353,6 +365,8 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                     closing_context = {**context, 'current_task': task, 'current_meta': meta,
                         'initial_task': t0, 'mode': config['mode'], 'final_selection_only': True,
                         'meta_evolution_allowed': False, 'need_meta_successor': False}
+                    if not memory or not memory.pending:
+                        closing_context['task_feedback'] = task_feedback(runs[-1])
                     selection_run = session.run('meta', meta, meta, 'M-final', closing_context,
                                                 config.get('meta_calls'), allow_meta=False)
                 except (Exception, KeyboardInterrupt) as exc:

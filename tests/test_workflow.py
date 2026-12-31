@@ -23,7 +23,7 @@ from rsi.history_view import json_bytes
 from rsi.local_qwen import APIRequestError, LocalQwen, LocalQwenMemoryError
 from rsi.recovery import MASK_ERROR, StageFailures
 from rsi.store import hashes
-from rsi.strategy import execution_evidence, model_fingerprint
+from rsi.strategy import execution_evidence, model_diff, model_signatures
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -38,8 +38,8 @@ def agent_step(agent, state, context, response):
 
 
 def io(operation, deadline, **args):
-    if operation == "model_fingerprint":
-        return model_fingerprint(Path(args["source"]) / "model.py")
+    if operation == "model_diff":
+        return model_diff(**args)
     if operation == "write_model":
         return write_model(**args)
     if operation == "hashes":
@@ -153,12 +153,15 @@ class Model:
             return json.dumps({"response": "Saved the requested edit"})
         if stage == "M-final":
             assert "finish_experiment.memory" in text
+            assert "model_diff" in text
             for unrelated in ("write_run_memory", "plan_next", "annotation_status", "select_validation",
                               "query_labels", "final_submission", "fit(task, records)", "predict(model, records)"):
-                assert unrelated not in text, unrelated
+                assert unrelated not in messages[0]["content"], unrelated
             return json.dumps({"tool_name": "finish_experiment", "tool_input": {
                 "artifact": "T00-A0", "reason": "Select the baseline for this test", "memory": note(39)}})
         if len(prompts) == 1:
+            assert "'name': 'read_artifact'" in messages[0]["content"]
+            assert "model_diff" in text
             if "Call plan_next directly" in text:
                 return json.dumps({"tool_name": "plan_next", "tool_input": {
                     "strategy": "Repair the inherited baseline", "basis": "Task failure"}})
@@ -173,6 +176,96 @@ class Model:
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_meta_reads_artifact_and_cannot_claim_a_change_on_recheck(self):
+        class Recheck(Model):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if stage == "M00":
+                    self.budget.calls += 1
+                    turns = self.prompts.setdefault(stage, [])
+                    turns.append(messages)
+                    if len(turns) == 1:
+                        assert "'name': 'read_artifact'" in messages[0]["content"]
+                        return json.dumps({"tool_name": "read_artifact", "tool_input": {
+                            "artifact": "T00-A0", "path": "model.py"}})
+                    if len(turns) == 2:
+                        assert "def features(records)" in messages[-2]["content"]
+                        return json.dumps({"tool_name": "write_run_memory", "tool_input": note(0)})
+                    return json.dumps({"tool_name": "plan_next", "tool_input": dict(plan(), action="validation")})
+                if stage == "T01":
+                    self.budget.calls += 1
+                    return json.dumps({"response": "Added new features"})
+                if stage == "M-final":
+                    assert '"status": "unchanged"' in messages[1]["content"]
+                return super().complete(messages, kind, identity, remaining, **kwargs)
+
+        result, records, events = self.run_fixture(2, Recheck)
+        self.assertEqual(result["status"], "completed", result.get("error"))
+        self.assertEqual(records["T00"]["model_diff"]["status"], "unchanged")
+        self.assertFalse(records["T00"]["execution"]["model_changed"])
+        self.assertEqual(records["T01"]["note"]["adoption"], "no")
+        self.assertEqual(records["T01"]["note"]["action"], "validation")
+        self.assertNotIn("add overlap", records["T01"]["note"]["change"])
+        self.assertNotIn("Added new features", records["T01"]["task_summary"])
+        self.assertFalse(records["T01"]["verified_evidence"])
+        self.assertTrue(any(e["event"] == "history_read" and e["request"]["op"] == "read_artifact" for e in events))
+
+    def test_repeated_repairs_keep_the_original_strategy_and_reject_unchanged_code(self):
+        class Retry(Model):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if stage not in ("T01", "T02", "T03"):
+                    return super().complete(messages, kind, identity, remaining, **kwargs)
+                self.budget.calls += 1
+                turns = self.prompts.setdefault(stage, [])
+                turns.append(messages)
+                if len(turns) == 1:
+                    if stage != "T01":
+                        assert '"original_action": "features"' in messages[1]["content"]
+                        assert '"original_strategy": "add overlap"' in messages[1]["content"]
+                    lines = (ROOT / "example/T00.py").read_text(encoding="utf-8").splitlines()
+                    if stage == "T02":
+                        lines.insert(0, "# Updated")
+                    if stage == "T03":
+                        lines.insert(lines.index("        F.append(f)"), "        f.append(n * rout)")
+                    return json.dumps({"tool_name": "write_model", "tool_input": {"source_lines": lines}})
+                return json.dumps({"response": "Applied the original feature plan"})
+
+        result, records, events = self.run_fixture(4, Retry)
+        self.assertEqual(result["incomplete_rounds"], ["T01", "T02"])
+        self.assertEqual(result["recovered_rounds"], 1)
+        self.assertEqual([e["verified"] for e in events if e["event"] == "repair_result"], [False, True])
+        self.assertEqual([e["run_id"] for e in events if e["event"] == "evaluation"], ["T00", "T03"])
+        self.assertEqual(records["T01"]["model_diff"]["status"], "unchanged")
+        self.assertEqual(records["T02"]["model_diff"]["status"], "format_only")
+        self.assertEqual(records["T02"]["note"]["adoption"], "no")
+        self.assertEqual(records["T03"]["task_execution"]["original_parent"], "T00-A0")
+        self.assertIn("+        f.append(n * rout)", records["T03"]["model_diff"]["patch"])
+
+    def test_model_diff_has_a_bounded_preview(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "model.py"
+            source.write_text("def features(records):\n    return " + repr("界" * 5000), encoding="utf-8")
+            diff = model_diff(temp, None, None, "T01")
+            self.assertTrue(diff["truncated"])
+            self.assertLessEqual(json_bytes(diff["patch"]), 8192)
+            self.assertEqual(diff["status"], "changed")
+
+    def test_feature_repair_rejects_regressor_only_edits(self):
+        source = (ROOT / "example/T00.py").read_text(encoding="utf-8")
+        original = model_signatures(source)
+        candidate = model_signatures(source.replace("max_depth=5", "max_depth=6"))
+        result = execution_evidence("repair", original, candidate, required_action="features")
+        self.assertTrue(result["model_changed"])
+        self.assertFalse(result["strategy_executed"])
+        self.assertIn("features function", result["error"])
+        changed = model_signatures(source.replace("MAXREG = 5", "MAXREG = 6"))
+        self.assertTrue(execution_evidence("repair", original, changed, required_action="features")["strategy_executed"])
+        # A fitting fix can preserve a feature change already present in the failed candidate.
+        corrected = model_signatures(source.replace("MAXREG = 5", "MAXREG = 6").replace("max_depth=5", "max_depth=6"))
+        self.assertTrue(execution_evidence("repair", changed, corrected, required_action="features",
+                                           original_parent=original)["strategy_executed"])
+
     def test_rejects_promise_and_cosmetic_rewrite_then_accepts_actual_change(self):
         class Attempts(Model):
             def complete(self, messages, kind, identity, remaining, **kwargs):
@@ -202,6 +295,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result["fallback_count"], 0)
         self.assertNotIn("shared_memory_id", records["T01"]["decision"])
         self.assertEqual(records["T01"]["result"]["artifact"], "T01-A0")
+        self.assertEqual(records["T01"]["model_diff"]["parent_artifact"], "T00-A0")
+        self.assertIn("+    return 2.0", records["T01"]["model_diff"]["patch"])
         self.assertTrue(records["T01"]["task_execution"]["model_changed"])
         self.assertEqual(sum(e.get("run_id") == "T01" and e["event"] == "evaluation" for e in events), 1)
 
@@ -230,6 +325,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result["incomplete_rounds"], [])
         self.assertEqual(result["reused_model_rounds"], ["T01"])
         self.assertFalse(records["T01"]["verified_evidence"])
+        self.assertEqual(records["T01"]["model_diff"]["status"], "unchanged")
+        self.assertEqual(records["T01"]["note"]["adoption"], "no")
+        self.assertEqual(records["T01"]["note"]["change"], "No model or data change.")
+        self.assertFalse(records["T01"]["execution"]["model_changed"])
         self.assertIsNone(records["T01"]["result"]["improvement_pct"])
         self.assertTrue(records["T01"]["task_execution"]["host_evaluation"])
         self.assertEqual(sum(e["event"] == "model_reused" for e in events), 1)
@@ -244,6 +343,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(execution_evidence("labels", base, augmented)["strategy_executed"])
         self.assertFalse(execution_evidence("combined", base, augmented)["strategy_executed"])
         self.assertTrue(execution_evidence("combined", base, dict(augmented, model_fingerprint="new"))["strategy_executed"])
+        self.assertFalse(execution_evidence("repair", augmented, base, required_action="combined",
+                                            original_parent=base)["strategy_executed"])
+        self.assertTrue(execution_evidence("repair", augmented, dict(augmented, model_fingerprint="new"),
+                                           required_action="combined", original_parent=base)["strategy_executed"])
 
     def test_early_finish_cannot_replace_a_planned_edit(self):
         class Promise(Model):
@@ -258,6 +361,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result["host_evaluation_rounds"], 1)
         self.assertEqual(result["valid_rounds"], 1)
         self.assertEqual(records["T01"]["evaluations"], 0)
+        self.assertEqual(records["T01"]["note"]["adoption"], "no")
         self.assertEqual([e["artifact"] for e in events if e["event"] == "evaluation"], ["T00-A0"])
 
     def test_host_scores_only_the_final_t00_submission(self):
@@ -285,6 +389,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result["fallback_count"], 0)
         attempts = records["T00"]["attempts"]
         self.assertEqual(len(attempts), 1)
+        self.assertEqual(records["T00"]["model_diff"]["parent_artifact"], "demo")
+        self.assertIn("+    return 9.0", records["T00"]["model_diff"]["patch"])
         self.assertNotEqual(attempts[0]["model_hash"], sha256(ROOT / "example/T00.py"))
         self.assertEqual(records["T01"]["start"]["artifact"], "T00-A0")
         self.assertEqual(result["meta_selection"]["decision"]["artifact"], "T00-A0")
@@ -504,6 +610,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNone(records["T01"]["result"]["score"])
         self.assertEqual(records["T01"]["note_source"], "host_evidence")
         self.assertEqual(records["T02"]["decision"]["action"], "repair")
+        self.assertEqual(records["T02"]["task_execution"]["required_action"], "features")
+        self.assertEqual(records["T02"]["task_execution"]["original_parent"], "T00-A0")
         self.assertEqual(records["T02"]["start"]["artifact"], "T01-A0")
         self.assertTrue(records["T01"]["task_execution"]["strategy_executed"])
         self.assertFalse(records["T01"]["task_execution"]["host_evaluation"])

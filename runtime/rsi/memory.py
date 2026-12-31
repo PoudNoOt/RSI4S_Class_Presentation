@@ -44,6 +44,42 @@ def _observation(evaluation, artifact, data_version, scorer, budget):
             "audit": audit.get("status"), "snapshot": evaluation.get("snapshot")}
 
 
+def _unchanged_note(note, start, execution, result):
+    """Bind the interpretation to the observed change, even for a final Meta note."""
+    baseline = execution["action"] == "baseline"
+    changed_data = execution["training_changed"] or execution["validation_changed"]
+    if execution.get("error") and not execution.get("model_reused") and not result["model_hash"]:
+        change = "No model edit could be verified."
+    elif baseline:
+        change = "Demo baseline. No model code change."
+    elif execution["training_changed"] and execution["validation_changed"]:
+        change = "Training membership and validation cohort changed. Model code unchanged."
+    elif execution["training_changed"]:
+        change = "Training membership changed. Model code unchanged."
+    elif execution["validation_changed"]:
+        change = "Validation cohort changed. Model code unchanged."
+    else:
+        change = "No model or data change."
+    if result["score"] is None:
+        finding = result["error"] or execution.get("error") or "No valid evaluation."
+    elif baseline or changed_data:
+        finding = f"Measured {METRIC} = {result['score']}."
+    else:
+        finding = f"Rechecked the same model and data. {METRIC} = {result['score']}. No model improvement tested."
+    note.update(change=change, finding=finding,
+                adoption="unknown" if baseline else "no",
+                model=start.get("model", "See the recorded model.py"),
+                features=start.get("features", "See the recorded model.py"))
+    if baseline:
+        note["action"] = "other" if result["score"] is not None else "repair"
+    elif changed_data and execution["strategy_executed"] and execution["required_action"] in ("labels", "validation"):
+        note.update(action=execution["required_action"], adoption="yes")
+    else:
+        note["action"] = "validation" if execution["strategy_executed"] else "repair"
+    for key in ("diagnosis", "applicable_when"):
+        note.pop(key, None)
+
+
 def _compact(experience):
     """Expose the decision evidence, not raw logs, local paths, samples or labels."""
     items = experience["examples"]
@@ -172,6 +208,7 @@ class ExperimentMemory:
                         "handoff_artifact": (task.get("handoff") or {}).get("artifact"),
                         "baseline_source": task.get("baseline_source"),
                         "task_execution": execution,
+                        "model_diff": task.get("model_diff"),
                         "task_trace": task.get("task_trace", []),
                         "fallback": task.get("fallback"),
                         "cost": _cost(task), "budget": self.budget,
@@ -236,8 +273,14 @@ class ExperimentMemory:
         decision = self.pending["decision"] or {}
         labels = decision.get("labels_added", 0)
         execution = self.pending.get("task_execution") or {}
-        model_changed = bool(parent and result["model_hash"] != parent and not execution.get("model_reused"))
+        model_changed = execution.get("model_changed", bool(parent and result["model_hash"] != parent))
+        if execution and not model_changed:
+            _unchanged_note(note, start, execution, result)
+        elif execution and not execution["strategy_executed"]:
+            note.update(action="repair", adoption="no", change="Model code changed, but the planned action was not verified.",
+                        finding=execution.get("error") or self.pending["task_error"] or "Incomplete Task handoff.")
         change = {"model_change": [parent, result["model_hash"]], "labels_added": labels,
+                  "model_changed": model_changed,
                   "model_reused": execution.get("model_reused", False),
                   "task_version": self.pending["task_version"], "agent_changes": decision.get("agent_changes", []),
                   "combined": bool(labels and model_changed)}
@@ -251,8 +294,12 @@ class ExperimentMemory:
             verified = False
         if result["score"] is not None and result.get("training_hash") != start.get("training_hash") and not labels:
             verified = False
-        return {**self.pending, "note": note, "execution": change, "flags": flags,
-                "result": result, "verified_evidence": verified}
+        record = {**self.pending, "note": note, "execution": change, "flags": flags,
+                  "result": result, "verified_evidence": verified}
+        if execution and (not model_changed or not execution["strategy_executed"]):
+            # The original claim is available in the Task record, not as a fact in subsequent prompts.
+            record["task_summary"] = note["change"]
+        return record
 
     def _save(self, record, writer):
         self.run.save(record)

@@ -390,9 +390,12 @@ class Session:
         memory_retry = False
         failures = StageFailures(kind, baseline=run_id == 'T00')
         reference = {}
-        fingerprint = None
+        original_parent = None
+        parent_workspace = None
+        model_diff = None
         demo_hash = None
         action = 'baseline' if run_id == 'T00' else 'other'
+        repair = context.get('repair_plan') or {}
 
         def snapshot(deadline):
             attempt = base / 'attempts' / f'{len(artifacts):04d}'
@@ -403,13 +406,19 @@ class Session:
             write_json(attempt / 'artifact.json', artifact)
             return attempt, artifact
 
+        def inspect_model():
+            nonlocal model_diff
+            if model_diff is None:
+                model_diff = run_io('model_diff', time.monotonic()+self.remaining(), workspace=str(workspace),
+                                    parent_workspace=parent_workspace, parent_artifact=artifact_parent, stage=run_id)
+                if run_id == 'T00':
+                    reference['model_fingerprint'] = model_diff.get('parent_fingerprint')
+            return model_diff
+
         def check_task_submission():
             """Check the submitted edit without executing scientific code or returning a score to Task."""
-            nonlocal fingerprint
-            if not (workspace / 'model.py').is_file():
-                raise ValueError('Save model.py with write_model before handoff.')
-            fingerprint = run_io('model_fingerprint', time.monotonic()+self.remaining(), source=str(workspace))
-            problem = model_edit_error(action, reference.get('model_fingerprint'), fingerprint)
+            required = repair.get('original_action', action)
+            problem = model_edit_error(required, reference, inspect_model(), original_parent=original_parent)
             if problem:
                 raise ValueError(problem)
 
@@ -430,7 +439,8 @@ class Session:
             except Exception as exc:
                 feedback = {'error': f'{type(exc).__name__}: {exc}', 'validation_cohort': cohort}
             feedback.update({'artifact': artifact['id'], 'task_version': identity, 'meta_version': meta_version,
-                             'automatic': True, 'model_fingerprint': fingerprint,
+                             'automatic': True, 'model_fingerprint': model_diff['model_fingerprint'],
+                             'feature_fingerprint': model_diff.get('feature_fingerprint'),
                              'snapshot': str(attempt), 'valid_primary_score': valid_score(feedback, self.evaluation.state.primary_table)})
             if run_id == 'T00':
                 baseline_source = 'example_initial' if artifact['files'].get('model.py') == demo_hash else 'task_generated'
@@ -522,10 +532,14 @@ class Session:
             if kind == 'task':
                 strategy = (context.get('memory', {}).get('strategy') or context.get('strategy') or {})
                 action = strategy.get('action', action)
+                if artifact_parent or repair.get('original_parent'):
+                    scores = {e['artifact']: e for r in self.store.records() for e in r.get('evaluations', [])}
+                    reference = scores.get(artifact_parent, {})
+                    if repair.get('original_parent'):
+                        original_parent = scores[repair['original_parent']]
                 if artifact_parent:
                     artifact = self.store.artifact(artifact_parent, deadline=time.monotonic()+self.remaining())
-                    reference = next((e for r in self.store.records() for e in r.get('evaluations', [])
-                                      if e['artifact'] == artifact_parent), {})
+                    parent_workspace = artifact['workspace']
                     self.check_start_time(kind)
                     run_io('copy', time.monotonic()+self.remaining(), source=artifact['workspace'], target=str(workspace))
                 else:
@@ -761,6 +775,8 @@ class Session:
                         elif op == 'write_model':
                             response = run_io('write_model', time.monotonic()+self.remaining(),
                                               workspace=str(workspace), source_lines=request['source_lines'])
+                            if not response.get('error'):
+                                model_diff = None
                         elif op in ALL_EVIDENCE_OPS:
                             if not hasattr(self.evaluation,'evidence'):
                                 raise ValueError('Evidence tools are available only for active-label tasks')
@@ -968,6 +984,9 @@ class Session:
                         fallback = dict(source='host_fallback', reason=error or 'Task call limit reached')
                         check_task_submission()
                         evaluate_submission()
+                    elif model_diff is None and workspace.is_dir() and self.remaining() > 0:
+                        # Keep the last attempted edit visible even if Task never handed off.
+                        inspect_model()
                 except HostIODeadline as exc:
                     status, error, failure = self.io_failure(exc)
                 except Exception as exc:
@@ -1003,9 +1022,13 @@ class Session:
                       'tool_calls': self.tool_calls, 'max_tool_calls': None,
                       'api_calls': calls, 'wall_seconds': time.monotonic() - begin}
             if kind == 'task':
-                result = evaluations[-1] if evaluations else {'model_fingerprint': fingerprint}
-                execution = execution_evidence(action, reference, result)
+                model_diff = model_diff or dict(status='unavailable', parent_artifact=artifact_parent,
+                                               patch='', truncated=False)
+                result = evaluations[-1] if evaluations else model_diff
+                execution = execution_evidence(action, reference, result, required_action=repair.get('original_action'),
+                                               original_parent=original_parent)
                 execution['strategy_executed'] = execution['strategy_executed'] and status == 'finished'
+                record['model_diff'] = model_diff
                 record['task_execution'] = execution
                 record['task_trace'] = [
                     {'op': item['request'].get('tool_name', item['request']['op']),

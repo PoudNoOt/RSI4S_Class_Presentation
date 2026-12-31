@@ -48,9 +48,9 @@ def execute(operation, arguments):
             return write_model(arguments['workspace'], arguments['source_lines'])
         except ValueError as exc:
             return {'error': str(exc)}
-    if operation == 'model_fingerprint':
-        from rsi.strategy import model_fingerprint
-        return model_fingerprint(Path(arguments['source']) / 'model.py')
+    if operation == 'model_diff':
+        from rsi.strategy import model_diff
+        return model_diff(**arguments)
     if operation == 'hashes':
         source = Path(arguments['source'])
         assert_plain_tree(source, ignore=('.tmp', '__pycache__'))
