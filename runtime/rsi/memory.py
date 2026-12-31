@@ -172,6 +172,7 @@ class ExperimentMemory:
                         "handoff_artifact": (task.get("handoff") or {}).get("artifact"),
                         "baseline_source": task.get("baseline_source"),
                         "task_execution": execution,
+                        "task_trace": task.get("task_trace", []),
                         "fallback": task.get("fallback"),
                         "cost": _cost(task), "budget": self.budget,
                         "remaining_seconds": self.evaluation.remaining(),
@@ -377,10 +378,10 @@ class ExperimentMemory:
         repair = recent["result"]["score"] is None or recent.get("failure_report", {}).get("needs_repair")
         if repair:
             strategy = ("Inspect the failure report and repair its cause. Create or correct model.py with "
-                        "write_model, then call evaluate before requesting labels.")
+                        "write_model, then submit the edits for host evaluation.")
         else:
-            strategy = ("Resume the validated model. Check the recorded results and test one focused "
-                        "improvement with evaluate on the same validation cohort.")
+            strategy = ("Resume the validated model. Implement one focused improvement based on the "
+                        "recorded results and keep the same validation cohort.")
         return dict(problem="Recover after an incomplete Meta stage", hypothesis="Verify a runnable model",
                     action="repair" if repair else "other", expected="unknown", strategy=strategy,
                     basis=reason, memory_id=self.latest, round_memory_id=self.latest, source="host_fallback")

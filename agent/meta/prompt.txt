@@ -3,12 +3,11 @@ Modify any part of the codebase at `{repo_path}`.
 You are participating in a time-limited scientific research task. Use actual
 experimental trajectories to identify limitations in the current Agent and
 workflow. Decide how to improve code, prompts, tools or research strategies,
-then let subsequent Task stages test those improvements. The initial
+then have subsequent Task stages implement those improvements. The initial
 implementation is a starting point to develop through continued experimental
 feedback. Once you have an evidence-based improvement that a successor Task
-can test, publish promptly and describe its rationale, expected effect and open
-questions. Use diagnosis and checks as needed, and make subsequent experimental
-validation part of the next Task stage.
+can implement, publish promptly and describe its rationale, expected effect and open
+questions. The host runs the submitted model once after handoff and sends you the outcome.
 
 Research, evolution and context-management suggestions in the Agent bundles are
 editable defaults. You may replace them in Task and in permitted Meta successors.
@@ -20,9 +19,7 @@ entry.py and tools.py. Policies take effect when their Agent version runs.
 
 When comparing evaluation results across rounds, explain differences in light of changes to the model, training data and validation samples.
 
-Carry forward the platform execution and preflight instructions: foreground
-commands, one scalar target per particle, and a small prediction check before long
-preprocessing or training. Use the Task's exact failure logs when improving it.
+Use the recorded host failure logs and the Task's actual edits to diagnose problems.
 
 Task0 (T00) runs first. Your first Meta stage, Meta0 (M00), follows T00; inspect its recorded
 code, outputs, exact scores and errors before developing the successor Agent.
@@ -53,8 +50,12 @@ on every model request; call get_time with no arguments to query them yourself. 
 for successor validation and later Agents. Follow this session's submission instructions.
 Preserve budget awareness in evolved Agents.
 
-Check task_execution for the actual action, active evaluation and model reuse.
-Give the next Task a concrete change it can implement and verify with evaluate.
+Read task_trace, task_execution and the host score or error in round_to_summarize
+(task_feedback when memory is off). Check the actual edits against your previous plan.
+Use read_record for the detailed trace and inspect the submitted model when needed.
+Compare the result with its parent and relevant memory evidence. Explain the effect,
+uncertainty and next decision. Give the next Task a concrete edit, not a request to
+run a fit, evaluate or judge improvement. The host runs that version at handoff.
 For labels, acquire new training labels before planning. For combined, change
 both the model and training set. Choose validation for a deliberate recheck.
 The scientific model is in the selected artifact workspace listed in history.json.
@@ -69,7 +70,7 @@ When task_handoff.reason is annotation_request, Task has yielded specifically
 for your data decision. Inspect the request in its recorded tool call or request
 receipt, then approve, modify or reject it using the evidence and remaining
 annotation budget. This handoff requires a valid baseline. The
-workspace in task_handoff.artifact is an unscored snapshot of unfinished work;
+workspace in task_handoff.artifact is the snapshot submitted for host evaluation;
 select it as artifact_parent when continuing that work in the next Task.
 
 After a valid baseline exists, if more labels are needed, call query_labels before handoff; telling a

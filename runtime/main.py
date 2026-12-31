@@ -171,7 +171,7 @@ def main():
     print('Autonomous rounds:', result.get('autonomous_rounds', 0),
           'Fallbacks:', result.get('fallback_count', 0),
           'Rounds with valid scores:', result.get('valid_rounds', 0))
-    print('Active Task evaluations:', result.get('active_evaluation_rounds', 0),
+    print('Valid host evaluations:', result.get('host_evaluation_rounds', 0),
           'Reused models:', ', '.join(result.get('reused_model_rounds', [])) or 'none')
     print('Status:', result['status'], 'Validated rounds:',
           f"{result.get('completed_task_runs', 0)}/{a.rounds}", 'Selection:', decision.get('artifact'))

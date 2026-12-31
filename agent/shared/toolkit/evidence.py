@@ -10,8 +10,7 @@ def tools(role, protocol=None):
          'description':'Preview up to ten permitted samples. Each shows label_available and, for acquired '
                        'spectra, label_array_lengths. Inputs are included when space permits. '
                        'record_count and next_offset refer to the full page. '
-                       'Use offset and limit (1..4096), pages=1. For bulk analysis, read '
-                       'problem_path/data/samples.sqlite in code. For exact page data, use read_tool_result '
+                       'Use offset and limit (1..4096), pages=1. For exact page data, use read_tool_result '
                        'with the call_id.',
          'input_schema':{'type':'object','properties':{**ids,
              'split':{'type':'string','enum':['train','val','pool','labeled','D0','Q','V','all']},
@@ -31,9 +30,9 @@ def tools(role, protocol=None):
           'input_schema':{'type':'object','properties':{**ids,'reason':{'type':'string'}},'required':['reason']}})
     else:
         shared += [
-            {'name':'select_validation','description':'Register the exact acquired sample IDs to use for internal validation where official V is absent. Each call replaces the selection; [] clears it. Choose your own splitting tools and revise the selection during research. The host checks sample ID and group ID disjointness before fitting. Official V stays unchanged. Read current roles through the public data interface. Pass sample_ids or a workspace sample_ids_file.',
+            {'name':'select_validation','description':'Apply the cohort specified by Meta using exact acquired sample IDs where official V is absent. Each call replaces the selection. The host checks sample ID and group ID disjointness before fitting. Official V stays unchanged. Read current roles with fetch_data. Pass sample_ids.',
              'input_schema':{'type':'object','properties':ids,'required':[]}},
-            {'name':'request_labels','description':'After completing the strategy and obtaining a valid score with evaluate in this round, propose sample IDs or an information gap to Meta. An accepted request ends this Task and starts the next Meta stage. Save useful files and notes first. Meta decides whether, what, how many and when to annotate. This request itself charges no labels. Invalid requests return an error without handing off.',
+            {'name':'request_labels','description':'After implementing the strategy, propose sample IDs or an information gap to Meta. A prior valid baseline is required. An accepted request ends this Task and triggers the same host evaluation as a final response. Meta then decides whether to annotate. This request itself charges no labels. Invalid requests return an error without handing off.',
              'input_schema':{'type':'object','properties':{**ids,'criteria':{'type':'string'},'count':{'type':'integer'},'reason':{'type':'string'}},'required':['reason']}},
         ]
     return shared

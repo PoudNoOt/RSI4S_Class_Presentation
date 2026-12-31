@@ -55,15 +55,9 @@ def repair_hint(operation, error, kind):
                 'For a missing baseline use action="repair" and expected="unknown".')
     if operation == 'select_validation':
         return 'Use acquired sample IDs from samples.sqlite. The T00 validation set is already registered.'
-    if kind == 'task' and operation in ('finish', 'request_labels'):
-        return 'Follow the current Meta strategy and call evaluate before handing off. Check the error above.'
-    if operation == 'evaluate' and MASK_ERROR in error:
-        return ('The spectrum fields are JSON lists. Convert both xs and ys with np.asarray(..., dtype=float) '
-                'before using ys[(np.abs(xs) > 300) & (np.abs(xs) < 450)]. '
-                'Save the corrected source with write_model and call evaluate on the real training records.')
-    if kind == 'task' and operation in ('write_model', 'bash', 'evaluate', 'tool_error'):
-        return ('Call write_model with source_lines, one JSON string per source line. '
-                'Define fit(task, records) and predict(model, records), then call evaluate.')
+    if kind == 'task':
+        return ('Inspect the current source with read_model and implement the Meta strategy with write_model. '
+                'Save fit(task, records) and predict(model, records), then finish. The host runs the model.')
     return 'Correct the reported error before retrying. Keep the request within the current tool schema.'
 
 
@@ -77,60 +71,28 @@ class StageFailures:
         self.consecutive = 0
         self.last = None
         self.baseline_failures = 0
-        self.last_command = None
-        self.command_streak = 0
 
-    def repeated_command(self, operation, response, request):
-        # Ignore changing log paths, timers and process IDs. A shell may return
-        # zero even when a program printed an exception or did no useful work.
-        if self.kind != 'task' or operation in ('get_time', 'read_tool_result'):
-            return False
-        if operation not in ('bash', 'python') or not request or request.get('op') != operation:
-            self.last_command = None
-            self.command_streak = 0
-            return False
-        key = (operation, request.get('command', request.get('code')),
-               response.get('returncode'), response.get('stdout'))
-        self.command_streak = self.command_streak + 1 if key == self.last_command else 1
-        self.last_command = key
-        if self.command_streak == 2:
-            response['repair_instruction'] = ('This command returned the same result twice. Stop repeating it. '
-                                              'Use the evaluation traceback to repair model.py with write_model, '
-                                              'then call evaluate. Do not fit an empty list.')
-        return self.command_streak >= 3
-
-    def observe(self, operation, response, request=None):
-        repeated = self.repeated_command(operation, response, request)
+    def observe(self, operation, response):
         error = response.get('error')
         if not error and response.get('returncode'):
             error = response.get('reason') or f"exit status {response['returncode']}"
-        if not error and operation == 'evaluate' and not response.get('valid_primary_score'):
-            error = 'No valid validation score'
         if not error:
             self.last = None
             self.consecutive = 0
-            if operation == 'evaluate':
-                self.baseline = False
-            if repeated:
-                return f'Three identical {operation} commands with unchanged output'
             return None
 
         self.total += 1
         key = (operation, error_key(str(error)))
         self.consecutive = self.consecutive + 1 if key == self.last else 1
         self.last = key
-        if self.consecutive == 2 or (operation == 'evaluate' and MASK_ERROR in str(error)):
+        if self.consecutive == 2:
             response['repair_instruction'] = repair_hint(operation, str(error), self.kind)
-        if self.baseline and operation in ('write_model', 'bash', 'evaluate', 'tool_error'):
+        if self.baseline and operation in ('write_model', 'tool_error'):
             self.baseline_failures += 1
-            if self.needs_example:
-                return 'Two failed baseline writes or evaluations'
+            if self.baseline_failures >= 2:
+                return 'Two failed baseline writes or tool requests'
         if self.consecutive >= 3:
             return f'Three consecutive failures in {operation}'
         if self.total >= 5:
             return 'Five failures in the current stage'
         return None
-
-    @property
-    def needs_example(self):
-        return self.baseline and self.baseline_failures >= 2

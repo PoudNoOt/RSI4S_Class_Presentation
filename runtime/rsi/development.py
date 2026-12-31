@@ -12,7 +12,11 @@ from rsi.store import hashes, seal
 
 
 def reusable_parent(records):
-    """Prefer the last scored snapshot, or the last nonempty workspace for repairs."""
+    """Keep a failed submission available for repair, otherwise prefer a scored snapshot."""
+    if records and records[-1].get('failure_report', {}).get('needs_repair'):
+        for artifact in reversed(records[-1]['artifacts']):
+            if 'model.py' in artifact['files']:
+                return artifact['id']
     valid = {e['artifact'] for r in records for e in r.get('evaluations', []) if e.get('valid_primary_score')}
     artifacts = [a for r in records for a in r['artifacts'] if a['files']]
     return next((a['id'] for a in reversed(artifacts) if a['id'] in valid),
@@ -139,9 +143,9 @@ class Development:
             'entry.step(state, context, response) returns {state, request}; '
             'each request uses one host operation. State is passed to the next fresh process.\n'
             'Host operations: both roles llm, finish, read_tool_result, list_history, read_record, read_version, read_artifact; '
-            'Task also bash, python, write_model, evaluate; Meta also bash, editor, create_candidate, read_file, '
+            'Task also read_model, write_model; Meta also bash, editor, create_candidate, read_file, '
             'write_file, check_candidate, submit_candidate. llm accepts role/content messages and returns {text}.\n'
-            'The initial model-facing tools are bash/editor/read_tool_result for Meta and bash/evaluate/read_tool_result for Task.\n'
+            'Task edits the model. The host trains and scores once at handoff. Meta interprets the results.\n'
             'read_tool_result accepts call_id, field (json or stdout), offset and limit. Only results from '
             'this session are accessible; next_offset pages through exact content. call_id identifies '
             'the executed request and raw result.\n'
@@ -191,7 +195,7 @@ class Development:
                     'After a valid baseline, only Meta may query_labels and Task may request_labels. '
                     'Task may revise internal validation after T00. '
                     'A successful Task request_labels ends that Task and hands off to Meta; '
-                    'task_handoff identifies the request and its unscored workspace snapshot. '
+                    'task_handoff identifies the request and its host-evaluated workspace snapshot. '
                     'Queries share one cumulative budget across all generations. '
                     'All iterative scores are validation scores. Test is unavailable.\n')
         seal(self.public)

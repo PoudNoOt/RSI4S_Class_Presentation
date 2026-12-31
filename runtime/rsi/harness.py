@@ -15,6 +15,7 @@ from rsi.common import ROOT, Journal, digest, git_commit, write_json, record_pat
 from rsi.closing import Finalizer
 from benchmarks.runtime import create_evaluation
 from rsi.freeze import code_hashes
+from rsi.history_view import evaluation_view
 from benchmarks.naturebench_active.release import release
 from rsi.providers import API_REQUEST_TIMEOUT_SECONDS
 from rsi.reporting import token_report
@@ -49,18 +50,18 @@ def summarize_rounds(runs, requested, eligible, review, fallbacks=None):
         state = run.get('status', 'not_started')
         reason = run.get('error')
         execution = run.get('task_execution', {})
-        active = execution.get('active_evaluation', False) and execution.get('artifact') in scores
-        executed = active and execution.get('strategy_executed', False)
-        if run and not executed:
-            reason = reason or execution.get('error') or 'Task did not complete the planned evaluation'
+        evaluated = execution.get('host_evaluation', False) and execution.get('artifact') in scores
+        executed = execution.get('strategy_executed', False)
+        if run and not (executed and evaluated):
+            reason = reason or execution.get('error') or 'Missing strategy execution or valid host evaluation'
         if not scores:
             reason = reason or next((e['error'] for e in reversed(run.get('evaluations', []))
                                      if e.get('error')), 'No eligible validation score')
         prior_meta = f'M{index-1:02d}' if index else None
         used_fallback = name in fallbacks or prior_meta in fallbacks
         rounds.append(dict(run_id=name, session_status=state, valid_artifacts=scores,
-                           passed=state == 'finished' and executed, error=reason,
-                           active_evaluation=active, strategy_executed=executed,
+                           passed=state == 'finished' and executed and evaluated, error=reason,
+                           host_evaluation=evaluated, strategy_executed=executed,
                            model_reused=execution.get('model_reused', False),
                            task_execution=execution,
                            baseline_source=run.get('baseline_source'), used_fallback=used_fallback))
@@ -71,7 +72,7 @@ def summarize_rounds(runs, requested, eligible, review, fallbacks=None):
     missing = [row['run_id'] for row in rounds if not row['passed']]
     reused = [row['run_id'] for row in rounds if row['model_reused']]
     return dict(task_rounds=rounds, completed_task_runs=sum(row['passed'] for row in rounds),
-                active_evaluation_rounds=sum(row['active_evaluation'] for row in rounds),
+                host_evaluation_rounds=sum(row['host_evaluation'] for row in rounds),
                 reused_model_rounds=reused, reused_model_count=len(reused),
                 autonomous_rounds=sum(row['passed'] and not row['used_fallback'] for row in rounds),
                 fallback_count=len(fallbacks), fallback_stages=fallbacks,
@@ -214,7 +215,8 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                 failure_records.append(task_run['failure_report'])
             if repair_plan:
                 repair_plan['next_task'] = task_run['run_id']
-                repair_plan['verified'] = task_run['task_execution']['strategy_executed']
+                execution = task_run['task_execution']
+                repair_plan['verified'] = execution['strategy_executed'] and execution['host_evaluation']
                 journal.add('repair_result', **repair_plan)
                 repair_plan = None
             if task_run.get('fallback'):
@@ -240,6 +242,11 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                             'next_task_call_allocation': config.get('task_calls')}
             if data_handoff:
                 meta_context['task_handoff'] = task_run['handoff']
+            if not memory:
+                meta_context['task_feedback'] = dict(
+                    stage=task_run['run_id'], summary=task_run['summary'], task_trace=task_run['task_trace'],
+                    task_execution=task_run['task_execution'],
+                    evaluations=[evaluation_view(e) for e in task_run['evaluations']])
             if task_run.get('failure_report'):
                 meta_context['failure_report'] = task_run['failure_report']
             meta_run = session.run('meta', meta, meta, f'M{index:02d}', meta_context,
@@ -396,7 +403,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                 summary['status'] = 'incomplete'
                 reasons = []
                 if summary['incomplete_rounds']:
-                    reasons.append('Missing completed Task evaluations or strategy evidence: ' + ', '.join(summary['incomplete_rounds']))
+                    reasons.append('Missing valid host evaluations or strategy evidence: ' + ', '.join(summary['incomplete_rounds']))
                 if not summary['selection_valid']:
                     reasons.append('Missing verified final selection')
                 summary['error'] = '. '.join(reasons)

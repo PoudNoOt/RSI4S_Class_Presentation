@@ -30,7 +30,7 @@ def tools(context):
         "hypothesis": _text("Testable prediction, recorded before the next Task starts"),
         "expected": {"type": "string", "enum": ["decrease", "increase", "unchanged", "unknown"]},
         "action": ACTION,
-        "strategy": _text("One concrete change to implement and verify with evaluate. Name the relevant code or data."),
+        "strategy": _text("One concrete edit for Task. Name the relevant code or data. The host runs the submitted model."),
         "basis": _text("Why this action is justified by the evidence and remaining budget"),
         "shared_memory_id": _text("Optional. Omit when no match is used. Otherwise use a returned shared ID."),
         "condition_differences": _text("Compare starting conditions and explain any conflicting evidence"),
@@ -38,8 +38,8 @@ def tools(context):
     if context.get("failure_report", {}).get("needs_repair"):
         return [{"name": "plan_next",
                  "description": ("Repair the failed Task. The host records the failure and links the round "
-                                 "automatically. Give the next Task one concrete change and a way to verify it "
-                                 "with evaluate. Explain the observed error in basis."),
+                                 "automatically. Give the next Task one concrete change. The host runs it at "
+                                 "handoff. Explain the observed error in basis."),
                  "input_schema": {"type": "object", "properties": {
                      "strategy": strategy["strategy"], "basis": strategy["basis"],
                      "action": {"type": "string", "enum": ["repair"]}},
@@ -47,7 +47,7 @@ def tools(context):
     return [
         {"name": "write_run_memory",
          "description": ("Summarize the completed Task in the Run Memory Bank before planning. "
-                         "The host selects the evaluated artifact and keeps an unscored handoff separate. "
+                         "Use task_trace and the host evaluation of the submitted artifact. "
                          "Use host evidence, never include credentials, raw data or labels. "
                          "The host returns this round's full memory first. If shared memory is enabled, "
                          "it then returns up to three feasible experiences from the Shared Task Memory Bank."),

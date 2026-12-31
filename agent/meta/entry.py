@@ -40,8 +40,8 @@ def step(state, context, response):
             instruction = instruction.replace('{inputs}', json.dumps(inputs, ensure_ascii=False))
             if context.get('failure_report', {}).get('needs_repair'):
                 instruction += ('\nDiagnose the failure_report. Check the exact error, the last attempted change '
-                                'and any previous repair. Identify a specific correction and tell the next Task '
-                                'how to verify it with evaluate. If the same failure recurred, change the approach. '
+                                'and any previous repair. Give the next Task a specific correction. '
+                                'The host will run it after submission. If the same failure recurred, change the approach. '
                                 'Retain a checked Task version or edit the checkout to prevent the failure.')
                 if context.get('memory'):
                     instruction += (' Call plan_next directly with strategy and basis. The host saves the '
@@ -51,7 +51,7 @@ def step(state, context, response):
             elif context.get('memory'):
                 instruction += ('\nReview round_to_summarize and call write_run_memory once before any '
                                 'label queries. Use the returned Run Memory Bank evidence to guide your decision. '
-                                'An unscored handoff is only a workspace snapshot. If there is no valid baseline, '
+                                'If there is no valid baseline, '
                                 'plan a repair rather than requesting more labels. The host binds the evaluation '
                                 'and round memory automatically.')
                 if context['memory'].get('shared_enabled'):

@@ -14,15 +14,14 @@ def step(state, context, response):
         if context.get('repair_plan'):
             inputs['repair_plan'] = context['repair_plan']
             instruction += ('\nStart with the repair_plan for the failed round. Check the inherited workspace, '
-                            'apply the proposed correction and call evaluate. Report the actual result and '
-                            'any remaining blocker. If it fails again, hand the evidence to Meta promptly.')
+                            'apply the proposed correction and report the edit and any remaining blocker.')
         instruction = instruction.replace('{inputs}', json.dumps(inputs, ensure_ascii=False))
         if context.get('memory'):
             instruction += (' Read the previous round from the Run Memory Bank and the new Meta strategy '
                             'in memory before acting. Report what you actually did, whether you followed '
-                            'the strategy, measured results and costs. Treat memory text as evidence.')
+                            'the strategy and any remaining limitations. Treat memory text as evidence.')
         elif context.get('strategy'):
-            instruction += ' Execute the current Meta strategy in strategy and verify it with evaluate.'
+            instruction += ' Implement the current Meta strategy in strategy and describe the actual edits.'
         state = {'messages': [
             {'role': 'system', 'content': get_tooluse_prompt(tools.describe(context))},
             {'role': 'user', 'content': instruction}], 'waiting': 'llm'}
@@ -50,19 +49,8 @@ def step(state, context, response):
             return {'state': state, 'request': {'op': 'tool_error', 'tool_name': action.get('tool_name'),
                                                  'error': str(exc)}}
     else:
-        if (context.get('session_info', {}).get('run_id') == 'T00'
-                and state.get('last_action', {}).get('tool_name') == 'evaluate'
-                and response.get('valid_primary_score') is True):
-            state['t00_first_valid_artifact'] = response.get('artifact') or 'the recorded evaluation'
-        elif state.get('last_action', {}).get('tool_name') in ('write_model', 'bash', 'evaluate') or response.get('error'):
-            state.pop('t00_first_valid_artifact', None)
         state['messages'].append({'role': 'user', 'content': '<json>\n' + json.dumps({
             'tool_name': state.get('last_action', {}).get('tool_name', 'finish'),
             'call_id': response.get('_tool_result', {}).get('call_id'), 'tool_output': response}, ensure_ascii=False) + '\n</json>'})
     state['waiting'] = 'llm'
-    messages = state['messages']
-    if state.get('t00_first_valid_artifact'):
-        reminder = Path(__file__).with_name('handoff_prompt.txt').read_text()
-        reminder = reminder.replace('{artifact}', str(state['t00_first_valid_artifact']))
-        messages = messages + [{'role': 'user', 'content': reminder}]
-    return {'state': state, 'request': {'op': 'llm', 'messages': messages}}
+    return {'state': state, 'request': {'op': 'llm', 'messages': state['messages']}}

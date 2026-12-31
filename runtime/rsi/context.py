@@ -92,6 +92,9 @@ class PromptContext:
             fixed = {
                 'host_instruction': instruction,
                 'execution_contract': (
+                    'Task reads and edits the model. The host runs the submitted version once at handoff. '
+                    'Meta interprets the outcome and plans the next edit.'
+                    if (initial_resources.get('session') or {}).get('kind') == 'task' else
                     'Bash runs with pipefail. All child processes are cleaned up whenever a tool call ends, '
                     'even if the shell exits successfully. Run work in the foreground or wait for children '
                     'in that same call; nohup/background jobs do not persist.'

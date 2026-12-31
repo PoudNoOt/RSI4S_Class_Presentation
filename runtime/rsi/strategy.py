@@ -11,12 +11,20 @@ def model_fingerprint(path):
     return digest(ast.dump(tree, include_attributes=False))
 
 
+def model_edit_error(action, original, current):
+    """Check the saved source before starting an expensive fit."""
+    if not current:
+        return "Save a complete model.py with write_model before handoff."
+    if action in ("features", "model", "combined") and current == original:
+        return f"Apply the Meta {action} strategy in model.py. Formatting alone does not change the model."
+    return None
+
+
 def execution_evidence(action, parent, result):
     """Use the actual evaluated program and memberships, independent of the Task's summary."""
     parent = parent or {}
     result = result or {}
-    valid = bool(result.get("valid_primary_score"))
-    active = valid and not result.get("automatic") and not result.get("reused")
+    evaluated = bool(result.get("valid_primary_score") and result.get("automatic") and not result.get("reused"))
     original = parent.get("model_fingerprint")
     current = result.get("model_fingerprint")
     same_model = bool(original and current and original == current)
@@ -27,18 +35,13 @@ def execution_evidence(action, parent, result):
     cohort = parent.get("validation_cohort", {}).get("sha256")
     new_cohort = result.get("validation_cohort", {}).get("sha256")
     validation_changed = bool(cohort and new_cohort and cohort != new_cohort)
-    error = None
-    if not active:
-        error = "Call evaluate yourself and obtain a valid score for the current model before handoff."
-    elif action in ("features", "model") and not changed:
-        error = f"Apply the Meta {action} strategy in model.py and call evaluate again. Formatting alone does not change the model."
-    elif action == "labels" and not training_changed:
-        error = "The labels strategy requires a changed training set. Check acquired labels and evaluate the updated set."
-    elif action == "combined" and not (changed and training_changed):
-        error = "The combined strategy requires changes to both the model and the training set. Apply both and evaluate."
-    elif action == "other" and not (changed or training_changed or validation_changed):
-        error = "Implement the planned change to the model or data and call evaluate again."
+    error = model_edit_error(action, original, current)
+    if not error and evaluated:
+        if action in ("labels", "combined") and not training_changed:
+            error = f"The {action} strategy requires a changed training set. Check acquired labels."
+        elif action == "other" and not (changed or training_changed or validation_changed):
+            error = "The planned change to the model or data was missing."
     return dict(action=action, parent_artifact=parent.get("artifact"), artifact=result.get("artifact"),
-                active_evaluation=active, model_reused=action != "baseline" and same_model, model_changed=changed,
+                host_evaluation=evaluated, model_reused=action != "baseline" and same_model, model_changed=changed,
                 training_changed=training_changed, validation_changed=validation_changed,
-                strategy_executed=error is None, error=error)
+                strategy_executed=error is None, error=error or result.get("error"))
