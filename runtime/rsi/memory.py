@@ -11,7 +11,7 @@ from rsi.memory_policy import (
 from rsi.memory_store import RunMemoryBank, SharedTaskMemoryBank
 
 
-def _cost(record):
+def stage_cost(record):
     before, after = record["budget_before"], record["budget_after"]
     return {"seconds": record["wall_seconds"], "calls": after["calls"] - before["calls"],
             "input_tokens": after["reported_prompt_tokens"] - before["reported_prompt_tokens"],
@@ -108,6 +108,7 @@ class ExperimentMemory:
     def __init__(self, directory, config, evaluation, journal):
         self.directory = Path(directory)
         self.experiment = self.directory.name
+        self.split_agents = config.get("data_agent", True)
         self.task = config["task"]
         self.journal = journal
         self.evaluation = evaluation
@@ -198,7 +199,7 @@ class ExperimentMemory:
             if item["artifact"]:
                 self.observations[item["artifact"]] = item
             attempts.append(item)
-        self.pending = {"stage": stage, "task": self.task, "experiment": self.experiment,
+        self.pending = {"data_execution": task.get("data_execution"), "stage": stage, "task": self.task, "experiment": self.experiment,
                         "id": f"run:{self.experiment}:{stage}", "target": METRIC,
                         "source_record": f"records/{stage}.json",
                         "task_version": task["task_version"], "meta_version": task["meta_version"],
@@ -211,12 +212,14 @@ class ExperimentMemory:
                         "model_diff": task.get("model_diff"),
                         "task_trace": task.get("task_trace", []),
                         "fallback": task.get("fallback"),
-                        "cost": _cost(task), "budget": self.budget,
+                        "cost": stage_cost(task), "budget": self.budget,
                         "remaining_seconds": self.evaluation.remaining(),
                         "remaining_labels": self.evaluation.annotation_status()["annotations_remaining"],
                         "evaluations": len(attempts),
                         "fits": sum(not item["reused"] and (item["score"] is not None or
                                     "Scientific worker failed" in item["error"]) for item in attempts)}
+        for key, value in (task.get("data_execution") or {}).get("cost", {}).items():
+            self.pending["cost"][key] += value
         if report:
             self.pending["failure_report"] = report
         self.read_ids.clear()
@@ -225,7 +228,7 @@ class ExperimentMemory:
         self.last_write = None
 
     def context(self, role, stage):
-        if role == "task":
+        if role in ("task", "data"):
             if not self.latest:
                 return {}
             return {"previous_round": self._read(self.latest, stage), "strategy": self.decision}
@@ -271,7 +274,7 @@ class ExperimentMemory:
         start = self.pending["start"]
         parent = start.get("model_hash")
         decision = self.pending["decision"] or {}
-        labels = decision.get("labels_added", 0)
+        labels = (self.pending.get("data_execution") or {}).get("labels_added", decision.get("labels_added", 0))
         execution = self.pending.get("task_execution") or {}
         model_changed = execution.get("model_changed", bool(parent and result["model_hash"] != parent))
         if execution and not model_changed:
@@ -284,6 +287,15 @@ class ExperimentMemory:
                   "model_reused": execution.get("model_reused", False),
                   "task_version": self.pending["task_version"], "agent_changes": decision.get("agent_changes", []),
                   "combined": bool(labels and model_changed)}
+        data = self.pending.get("data_execution") or {}
+        if data:
+            change.update(pipeline_changed=data.get("pipeline_changed", False),
+                          predictor_changed=data.get("predictor_changed", False))
+            if change["pipeline_changed"] and change["predictor_changed"]:
+                change["combined"] = True
+            if labels and data.get("selection"):
+                selection = data["selection"]
+                note["selection"] = f"{selection['method']} count={labels} seed={selection['seed']}"
         flags = sorted({flag for attempt in attempts for flag in attempt["flags"]})
         verified = bool(start.get("score") is not None and result.get("artifact") and (labels or model_changed)
                         and (result["score"] is not None and result["comparable"]
@@ -341,7 +353,7 @@ class ExperimentMemory:
         matches = retrieve(self.experiences.values(), problem, current, actions, labels_left, seconds_left)
         self.retrieved = matches[:MAX_READS - self.failure_reads]
         next_operations = ["plan_next"]
-        if self.baseline:
+        if self.baseline and not self.split_agents:
             next_operations.insert(0, "query_labels")
         response = {"status": "saved", "memory_id": self.latest, "next_operations": next_operations,
                     RUN_NAME: {"latest": latest, "related": local}}
@@ -444,8 +456,11 @@ class ExperimentMemory:
                    and "newly_annotated" in t["response"]]
         self.decision = {**plan, "stage": meta["run_id"], "task_version": meta["task_version"],
                          "meta_version": meta["meta_version"], "agent_changes": changes,
-                         "cost": _cost(meta), "labels_added": sum(q["newly_annotated"] for q in queries),
+                         "cost": stage_cost(meta), "labels_added": sum(q["newly_annotated"] for q in queries),
                          "queries": [q["query_id"] for q in queries]}
+        if self.split_agents and not queries:
+            self.decision.pop("labels_added", None)
+            self.decision.pop("queries", None)
         self.journal.add("memory_decision", **self.decision)
 
     def finish(self, final):

@@ -514,7 +514,7 @@ class APIClient:
                 raise APIOutputTruncated('Complete-history evidence notes reached the output limit; '
                                          'retry this segment with shorter, complete JSON notes.')
             content = content.replace(self.key, '[REDACTED]')
-            if self.stop_after_action and role in ('meta', 'task') and purpose is None:
+            if self.stop_after_action and role in ('meta', 'task', 'data') and purpose is None:
                 bounded = bounded_agent_response(content, choice.get('finish_reason'))
                 self.journal.add('api_action_bounded', call=call, raw_characters=len(content),
                                  delivered_characters=len(bounded), finish_reason=choice.get('finish_reason'))

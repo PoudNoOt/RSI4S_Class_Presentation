@@ -154,7 +154,7 @@ class LocalQwen:
                 raise APIOutputTruncated('Complete-history notes exceeded the local Qwen output limit')
             if not content.strip():
                 raise APIRequestError('Local Qwen returned empty content')
-            if not purpose and role in ('task', 'meta'):
+            if not purpose and role in ('task', 'meta', 'data'):
                 return bounded_agent_response(content, reason)
             return content
         except (TimeoutError, OSError, ValueError) as exc:

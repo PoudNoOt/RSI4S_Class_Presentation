@@ -39,7 +39,7 @@ def task_context(data_dir):
 
 def task_feedback(run):
     """The same host evidence is available to Meta when the memory banks are disabled."""
-    return dict(stage=run['run_id'], summary=run['summary'], task_trace=run['task_trace'],
+    return dict(stage=run['run_id'], data_execution=run.get('data_execution'), summary=run['summary'], task_trace=run['task_trace'],
                 task_execution=run['task_execution'], model_diff=run['model_diff'],
                 evaluations=[evaluation_view(e) for e in run['evaluations']])
 
@@ -90,6 +90,7 @@ def summarize_rounds(runs, requested, eligible, review, fallbacks=None):
 
 def run_task(config, task_id, directory, client_factory=None, verify=True):
     config = {**config, 'task': task_id, 'rounds': evolution_round_limit(config)}
+    config.setdefault('data_agent', True)
     retire_stage_limits(config)
     # Legacy configs cannot re-enable the removed post-hoc model reviewer.
     config.pop('judge', None)
@@ -186,6 +187,8 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                           research_started=research_started, memory=memory)
         m0 = store.publish_seed('meta', rationale='Shared minimal generic M0')
         t0 = store.publish_seed('task', rationale='Shared minimal generic T0; no task-specific strategy')
+        split = config['data_agent']
+        data = store.publish_seed('data', rationale='MAT_05 Data Agent') if split else None
         meta, task = m0, t0
         context = {'task_id': task_id, 'task': task_context(data_dir),
                    'problem_path': str(evaluation.evidence.problem if hasattr(evaluation,'evidence') else data_dir/'problem'),
@@ -198,11 +201,14 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                 'Use the available packages. Research ends after selection, before Test.')
         if hasattr(evaluation,'evidence'):
             context['annotation'] = evaluation.annotation_status()
-        for identity in (m0, t0):
+        if split:
+            context['data_agent'] = True
+        for identity in ((m0, t0, data) if split else (m0, t0)):
             info = store.version(identity)[1]
             candidate = store.create(info['kind'], identity)
             session.check(candidate, context)
         artifact_parent = None
+        round_plan = dict(action='baseline', agents=[], label_budget=0)
         for index in range(config['rounds']):
             if evaluation.remaining() < 1:
                 raise BudgetExceeded('Insufficient research time to start another Task')
@@ -214,6 +220,16 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                 raise RuntimeError('Fixed Meta invariant violated')
             store.version(m0)
             task_context_for_round = {**context, 'repair_plan': repair_plan} if repair_plan else context
+            if split:
+                task_context_for_round = {**task_context_for_round, 'round_plan': round_plan}
+                data_execution = dict(stage=f'D{index:02d}', status='skipped', labels_added=0)
+                if 'data' in round_plan['agents']:
+                    data_run = session.run('data', data, meta, f'D{index:02d}', task_context_for_round,
+                                           config.get('data_calls'), artifact_parent,
+                                           session_info=dict(kind='data', run_id=f'D{index:02d}', round_number=index+1))
+                    data_execution = data_run['data_execution']
+                task_context_for_round['data_execution'] = data_execution
+                journal.add('round_route', run_id=f'T{index:02d}', **round_plan)
             task_run = session.run('task', task, meta, f'T{index:02d}', task_context_for_round,
                                     config.get('task_calls'), artifact_parent,
                                     session_info=session_context(config, 'task', index))
@@ -248,6 +264,9 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                             'mode': config['mode'], 'need_meta_successor': False,
                             'meta_evolution_allowed': allow_meta,
                             'next_task_call_allocation': config.get('task_calls')}
+            if split:
+                meta_context['completed_plan'] = round_plan
+                meta_context['labels_added'] = task_run['data_execution']['labels_added']
             if data_handoff:
                 meta_context['task_handoff'] = task_run['handoff']
             if not memory:
@@ -270,7 +289,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
             submitted = meta_run['submitted']
             report = task_run.get('failure_report') or {}
             if report.get('needs_repair') and 'task' in submitted:
-                decision = memory.decision if memory else None
+                decision = memory.decision if memory else meta_run.get('round_plan')
                 original = previous_repair['original_strategy'] if previous_repair else prior_plan.get('strategy')
                 repair_plan = dict(stage=task_run['run_id'], meta=meta_run['run_id'],
                                    source='host_fallback' if meta_run.get('fallback') else 'meta',
@@ -279,6 +298,17 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                                    original_parent=execution['original_parent'],
                                    original_strategy=original,
                                    strategy=(decision or {}).get('strategy', meta_run.get('summary')))
+                if split:
+                    if previous_repair:
+                        repair_plan['required_sections'] = previous_repair['required_sections']
+                    else:
+                        required = []
+                        if 'task' in round_plan['agents']:
+                            required.append('predictor')
+                        if round_plan['action'] in ('features', 'pipeline') or (
+                                round_plan['action'] == 'combined' and 'task' not in round_plan['agents']):
+                            required.append('pipeline')
+                        repair_plan['required_sections'] = required
                 report['repair'] = repair_plan
                 journal.add('repair_planned', **repair_plan)
             failure = meta_run.get('failure') or {}
@@ -293,8 +323,16 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
             if 'task' not in submitted:
                 raise RuntimeError('Meta did not submit the required Task successor: ' + str(meta_run['error'] or meta_run['status']))
             task, artifact_parent = submitted['task']['version'], submitted['task']['artifact_parent']
+            if split:
+                next_plan = (memory.decision if memory else meta_run.get('round_plan')) or {}
+                if not next_plan.get('agents'):
+                    next_plan = {**next_plan, 'action': 'repair' if repair_plan else 'model',
+                                 'agents': (round_plan['agents'] or ['task']) if repair_plan else ['task'],
+                                 'label_budget': (round_plan['label_budget'] if repair_plan
+                                                  and not task_run['data_execution']['labels_added'] else 0)}
+                round_plan = next_plan
             if not memory:
-                context['strategy'] = dict(stage=meta_run['run_id'], action='repair' if repair_plan else 'other',
+                context['strategy'] = round_plan if split else dict(stage=meta_run['run_id'], action='repair' if repair_plan else 'other',
                                            strategy=meta_run.get('summary'))
             if submitted['task'].get('decision') == 'retain':
                 journal.add('task_retained', version=task, after_run=meta_run['run_id'],

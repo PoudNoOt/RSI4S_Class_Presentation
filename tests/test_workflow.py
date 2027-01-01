@@ -552,7 +552,7 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             root = Path(temp)
             directory = root / "fixture"
-            config = dict(mode="fixed", model="deepseek-flash", python=sys.executable, data_root=str(root),
+            config = dict(data_agent=False, mode="fixed", model="deepseek-flash", python=sys.executable, data_root=str(root),
                           memory_root=str(root / "memory"), budget=dict(solve_seconds=36000, wall_seconds=36000,
                           api_calls=None, api_tokens=None), sandbox_resources={}, naturebench_active=True)
             config.update(rounds=rounds, reuse_artifacts=True)
@@ -576,6 +576,62 @@ class WorkflowTests(unittest.TestCase):
                        for p in (directory / "memory_records").glob("T*.json")}
             events = [json.loads(line) for line in (directory / "events.jsonl").read_text(encoding="utf-8").splitlines()]
             return result, records, events
+
+    def test_data_task_and_joint_rounds(self):
+        from test_data_agent import RoutedModel, PoolEvaluation
+        result, records, events = self.run_fixture(5, RoutedModel, PoolEvaluation, data_agent=True)
+        self.assertEqual(result["status"], "completed", result.get("error"))
+        self.assertEqual(result["completed_task_runs"], 5, str([(e.get("run_id"), e.get("response"))
+            for e in events if e["event"] == "agent_action" and e["response"].get("error")])[:1500])
+        self.assertEqual([e["run_id"] for e in events if e["event"] == "evaluation"],
+                         ["T00", "T01", "T02", "T03", "T04"])
+        calls = {e["run_id"] for e in events if e["event"] == "agent_llm"}
+        self.assertEqual({s for s in calls if s.startswith(("D", "T"))}, {"D01", "T02", "D03", "T03", "D04"})
+        for i, flags in enumerate([(False, False), (True, False), (False, True), (True, True), (False, False)]):
+            data = records[f"T{i:02d}"]["data_execution"]
+            self.assertEqual((data["pipeline_changed"], data["predictor_changed"]), flags)
+        self.assertEqual(records["T04"]["execution"]["labels_added"], 2)
+        self.assertTrue(records["T04"]["task_execution"]["training_changed"])
+        self.assertEqual(records["T03"]["cost"]["calls"], 4)
+
+    def test_data_repair_and_budget(self):
+        from test_data_agent import RoutedModel, PoolEvaluation
+
+        class RepairData(RoutedModel):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if stage == "D01":
+                    self.budget.calls += 1
+                    return json.dumps({"response": "No edit"})
+                if stage == "M01":
+                    self.budget.calls += 1
+                    return json.dumps({"tool_name": "plan_next", "tool_input": {
+                        "strategy": "Append the radial descriptor", "basis": "feature edit missing"}})
+                return super().complete(messages, kind, identity, remaining, **kwargs)
+
+        result, records, events = self.run_fixture(3, RepairData, PoolEvaluation, data_agent=True)
+        self.assertEqual(result["incomplete_rounds"], ["T01"])
+        self.assertEqual(records["T01"]["data_execution"]["status"], "retry_limit")
+        self.assertEqual(records["T02"]["task_execution"]["required_action"], "features")
+        self.assertEqual([e["run_id"] for e in events if e["event"] == "evaluation"], ["T00", "T02"])
+
+    def test_routing_without_memory(self):
+        from test_data_agent import RoutedModel, PoolEvaluation
+
+        class Direct(RoutedModel):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if kind == "meta":
+                    self.budget.calls += 1
+                    if stage == "M-final":
+                        return json.dumps({"tool_name": "finish_experiment", "tool_input": {
+                            "artifact": "T01-A0", "reason": "verified improvement"}})
+                    return json.dumps({"tool_name": "plan_next", "tool_input": dict(plan(), agents=["data"])})
+                return super().complete(messages, kind, identity, remaining, **kwargs)
+
+        result, _, events = self.run_fixture(2, Direct, PoolEvaluation, data_agent=True, memory_mode="off")
+        self.assertEqual(result["completed_task_runs"], 2, result.get("error"))
+        self.assertIn("D01", [e["run_id"] for e in events if e["event"] == "agent_llm"])
 
     def test_failed_round_repair_and_continuation(self):
         class BrokenFit(Evaluation):

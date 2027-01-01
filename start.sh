@@ -3,7 +3,7 @@ set -euo pipefail
 case "${1:-}" in
     check) args=(--check) ;;
     run) args=() ;;
-    *) echo 'Usage: bash start.sh {check|run} [--rounds 40] [--seconds N] [--gpu 0] [--llm-gpu 1] [--model Qwen/Qwen3-8B|deepseek-flash] [--mode fixed|coevolve] [--memory-mode off|run|both] [--no-publish] [--memory-snapshot N] [--memory-root DIR]'; exit 2 ;;
+    *) echo 'Usage: bash start.sh {check|run} [--rounds 40] [--seconds N] [--gpu 0] [--llm-gpu 1] [--model Qwen/Qwen3-8B|deepseek-flash] [--mode fixed|coevolve] [--memory-mode off|run|both] [--legacy-agents] [--no-publish] [--memory-snapshot N] [--memory-root DIR]'; exit 2 ;;
 esac
 shift
 if [[ "$(uname -s)" != Linux || ! -x /usr/bin/bwrap ]]; then

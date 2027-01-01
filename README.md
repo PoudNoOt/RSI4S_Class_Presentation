@@ -1,8 +1,8 @@
 # MAT_05 科研智能体与双记忆库
 
-用 RSI4S-Bench 的 Task 和 Meta 预测上转换纳米颗粒的发光强度。Task 实施修改，宿主自动训练和验证。Meta 结合执行轨迹、评测结果和记忆判断改动效果，决定是否获取标签并提出下一轮修改方案。最终由 Meta 选择一个验证合格的模型。
+在 RSI4S-Bench 上预测上转换纳米颗粒的发光强度。Meta 提出科研假设，指定执行者和标签预算。Data 编辑数据处理与特征代码、从 Q 池选样。Task 编辑回归模型。宿主合并代码并训练、验证一次，Meta 根据实测结果决定下一步，最后选择验证合格的模型。
 
-默认运行 **40 轮 Task（T00–T39）**，中间有 39 次 Meta 指导，最后由 M-final 选模。每次实验有独立的 **Run Memory Bank**。同一科研任务下的后续实验可以复用 **Shared Task Memory Bank** 里的经验。[设计与验收规则](docs/memory-bank.md)
+默认运行 **40 轮实验（T00–T39）**，中间有 39 次 Meta 指导，最后由 M-final 选模。每次实验有独立的 **Run Memory Bank**。同一科研任务下的后续实验可以复用 **Shared Task Memory Bank** 里的经验。[设计与验收规则](docs/memory-bank.md)
 
 ## 运行
 
@@ -16,7 +16,7 @@ sudo apt install python3.12-venv curl bubblewrap libseccomp2
 # 复现示例，无需密钥
 bash start.sh check
 
-# 启动 40 轮实验，Task 和 Meta 默认共用本地 Qwen3-8B BF16
+# 启动 40 轮实验，三个智能体默认共用本地 Qwen3-8B BF16
 bash start.sh run
 
 # 用 3 轮检查 T01 到 T02 的记忆交接，读取共享库但不发布
@@ -27,7 +27,7 @@ bash start.sh run --rounds 3 --no-publish
 
 `run` 先用示例 T00 检查环境，再启动独立实验，使用本地 Qwen3-8B BF16。显式指定 `--model deepseek-flash` 时才会提示输入 API Key 并产生 API 费用。默认研究预算按每轮 900 秒计算，**40 轮共用 36,000 秒（10 小时）**。用 `--seconds` 指定整场研究的总预算，`--rounds` 可设为 1–40。预算耗尽或运行失败时可能提前结束，实际轮数以 `summary.json` 为准。安装、启动检查和最终只读选模另计。最终选模没有独立硬时限。
 
-本地推理使用 `/data1/users/sxp/sxp/modal/Qwen3-8B` 和 `/data1/users/sxp/.conda/envs/modal/bin/python`。Task 和 Meta 共用一个进程，每次独立传入消息。默认自动选择空闲 GPU，也可用 `--llm-gpu 1` 指定。启动时检查至少 21 GiB 可用显存，运行时显存占用随上下文长度增加。
+本地推理使用 `/data1/users/sxp/sxp/modal/Qwen3-8B` 和 `/data1/users/sxp/.conda/envs/modal/bin/python`。三个智能体共用一个进程，每次独立传入消息。默认自动选择空闲 GPU，也可用 `--llm-gpu 1` 指定。启动时检查至少 21 GiB 可用显存，运行时显存占用随上下文长度增加。
 
 加载 Qwen3-8B 时启用两倍 YaRN，输入和输出共用 **65,536 个 token**。关闭思考模式，按贪心解码。每次最多输出 4,096 个 token，输入超过 61,440 个 token 时，输出上限缩减为剩余的上下文空间。实际配置记录在本次运行的 `calls/model_limits.json`。
 
@@ -41,7 +41,7 @@ bash start.sh run --rounds 3 --no-publish
 
 | 阶段 | 只读输入 | 可写目录 |
 | --- | --- | --- |
-| Task 与 Meta | Task 通过工具读取模型和允许的样本。Meta 可读获准的历史、版本和产物 | Task 用 `write_model` 保存模型。Meta 可编辑开发副本 |
+| 智能体 | Data 和 Task 可以读取模型。Data 可读取训练样本和候选输入，Meta 可查历史与产物 | Data 与 Task 各自编辑一个代码段。Meta 可编辑开发副本 |
 | 模型拟合 | 已授权的训练记录和输入格式样例 | 拟合工作区 |
 | 冻结预测 | 无标签验证输入、模型代码和权重 | `output/` 和 `.tmp/` |
 
@@ -49,21 +49,39 @@ API 密钥、组织方私有标签和共享记忆数据库由宿主管理。CPU 
 
 ## 基线与失败恢复
 
-正式实验的 T00 启动时，宿主按区域数量分层，用固定种子 0 将 D0 的 557 条记录划为 457 条训练、100 条验证。宿主将 [Demo 回归模型](example/T00.py) 写入工作区的 `model.py`。T00 可以保留或修改这份代码，交接后宿主评测最终版本 `T00-A0`。保留原版时记录 `baseline_source=example_initial`，改写后记录 `task_generated`。
+正式实验的 T00 启动时，宿主按区域数量分层，用固定种子 0 将 D0 的 557 条记录划为 457 条训练、100 条验证。宿主将 [Demo 回归模型](example/T00.py) 写入工作区的 `model.py`。T00 自动评测原版，不调用 Data 或 Task 大模型。历史双智能体流程可用 `--legacy-agents` 对照运行。默认模式固定验证集。
 
-**Task 负责实施修改。** 后续 Task 读取上一轮记忆和 Meta 策略，通过 `read_model` 查看代码，使用 `write_model` 保存完整源码。它可以改写特征提取、训练逻辑、回归器和预测函数。结束时说明具体修改或沿用原因。Task 的工具权限限于读写模型、查看证据和实施数据相关指令。
+### Meta 调度
 
-**宿主负责训练和验证。** Task 正常结束或提交有效的标签申请后，宿主保存一份快照，自动执行一次拟合、预测和评分。多次编辑只评测最终版本。训练和验证计入本轮预算。Task 无需调用 `evaluate`。
+Meta 使用 `plan_next` 同时提供研究假设、策略、执行者 `agents` 和本轮标签上限 `label_budget`。不购买标签时省略上限。以下是常用组合。
+
+| action | agents | 允许的操作 |
+| --- | --- | --- |
+| `features` | `["data"]` | 编辑特征函数或它的依赖，保留回归器 |
+| `pipeline` | `["data"]` | 修改标签解析、清洗等预处理，保持官方目标和评分尺度 |
+| `model` | `["task"]` | 修改回归器、训练逻辑、集成或预测函数 |
+| `features` 或 `pipeline` | `["data","task"]` | Data 先修改数据段，Task 读取合并结果再修改回归器 |
+| `labels` | `["data"]` | 仅补充训练样本，设置正整数上限 |
+| `combined` | `["data"]` 或 `["data","task"]` | 购买标签并修改数据段或回归器 |
+| `repair` | 按故障指定 | 核对原策略及原始父版本，已购买的标签不会重复购买 |
+
+`Dxx` 只在需要 Data 时启动。`Txx` 始终保存本轮交接与评测结果。若未安排 Task，程序继承回归器并跳过 Task 推理。未通过提交检查的版本不训练。两个智能体都能自主写 Python，可用 `old` 和 `new` 精确替换一处，或用 `source_lines` 完整重写各自的代码段。
+
+**Data** 用 `read_pipeline` 和 `write_pipeline` 管理 `_label_target`、`features` 及辅助函数。画像按区域数和掺杂元素组合统计覆盖度，检查半径、浓度、光谱和重复输入。异常仅标记。宿主按区域数量和掺杂组合汇总验证误差与偏差，仅展示至少 3 条样本的组。小组结果需谨慎解释。
+
+**选样** 由 Data 调用 `select_samples`。每次获批最多执行一批，可用 `exact` 指定 ID、`random` 随机抽样、`stratified` 在区域数与元素组合分层间轮流抽取。支持 `regions`、`element` 和 `seed`。仅可选择未购买且不与验证组重叠的 Q 样本。成功扣费立即生效，后续训练失败也保留数据。修复时仅允许重试之前完全未使用的已批准批次。
+
+**Task** 用 `read_model` 和 `write_model` 管理回归器。保留 `fit(task, records)`、`predict(model, records)` 和 Data 函数调用。两个代码段共享 `np` 和 `json`。宿主把它们保存为一个可独立评测的 `model.py`，在隔离环境内训练与预测。代码段和语法树核对验证实际编辑，科研假设是否得到支持由 Meta 结合实测结果判断。
 
 **Meta 负责判断效果。** 每轮自动提供 `model_diff`、`task_trace`、`task_execution` 和实测评分或错误。T00 对照 Demo，后续轮次对照实际继承的模型。代码差异预览上限为 8 KiB，`truncated=true` 表示有截断。常规 Meta 和 M-final 均可用 `read_artifact` 指定产物 ID 和 `path="model.py"` 读取完整源码。
 
-宿主在训练前核对模型策略所需的 Python 语法树变化，空行和注释变化不计入。已有 `features` 函数时，特征策略还须改变该函数或它引用的函数和全局变量。选样策略要求训练集变化，组合策略要求模型和训练集都变化。验证策略可以复测已有模型。旧模型复测时，宿主按实测结果填写记忆中的改动和采纳状态。
+宿主在训练前核对模型策略所需的 Python 语法树变化，空行和注释变化不计入。已有 `features` 函数时，特征策略还须改变该函数或它引用的函数和全局变量。选样策略要求训练集变化，组合策略要求模型和训练集都变化。旧模型复测时，宿主按实测结果填写记忆中的改动和采纳状态。
 
 训练光谱以 JSON 列表读入。用布尔掩码筛选波段前，先将波长和强度都转换为 NumPy 数组。
 
-T00 写模型或解析工具请求累计失败两次、达到调用上限或遇到可恢复的推理中断时，宿主在剩余预算内运行当前已保存的版本作为兜底。模型回复解析错误也会计入失败。连续两次出现相同错误时提供修复提示，连续三次相同错误或单阶段累计五次错误时停止重试。
+连续两次出现相同错误时提供修复提示，连续三次相同错误或单阶段累计五次错误时停止重试。
 
-每轮 Task 最多使用 40 次模型调用或 600 秒，常规 Meta 最多使用 30 次调用或 300 秒，先到为准。各阶段共享总预算。评测失败、达到阶段上限或进程异常时，宿主记录简要错误。只要还有轮次和预算，Meta 就能根据错误提出修改方案。
+每轮 Data 和 Task 分别最多使用 40 次模型调用或 600 秒，常规 Meta 最多使用 30 次调用或 300 秒，先到为准。各阶段共享总预算。评测失败、达到阶段上限或进程异常时，宿主记录简要错误。只要还有轮次和预算，Meta 就能根据错误提出修改方案。
 
 例如 T01 未获得有效评分时，M01 可以直接调用 `plan_next`，用 `basis` 说明故障，用 `strategy` 给出修改步骤。宿主优先将失败快照交给 T02 修复，Meta 也可以选择其他父版本。修复计划沿用原策略和起点，`task_execution.required_action` 记录实际验收的动作。连续修复时仍须满足原要求并获得有效评分，才计入 `recovered_rounds`。只有通过验证的产物才可用于最终选模。如果 Meta 进程崩溃或达到重试上限，宿主保留已核验的 Task 版本并提供修复步骤。
 
@@ -73,10 +91,10 @@ T00 写模型或解析工具请求累计失败两次、达到调用上限或遇�
 
 | 记忆库 | 写入与读取 | 默认位置 |
 | --- | --- | --- |
-| Run Memory Bank | Meta 总结每轮实测结果，宿主核对分数、产物、成本和父版本。下一轮 Task 直接读取最近一条记忆和新策略 | 本次 `Run` 目录下的 `run_memory.sqlite` |
+| Run Memory Bank | Meta 总结每轮实测结果，宿主核对分数、产物、成本和父版本。下一轮获调度的 Data 和 Task 直接读取最近一条记忆和新策略 | 本次 `Run` 目录下的 `run_memory.sqlite` |
 | Shared Task Memory Bank | 启动时固定共享版本，实验结束后筛选并发布。单次结果为候选，多次独立验证后可标为已验证 | `~/.local/share/mat05-starter/memory/MAT_05.sqlite` |
 
-Meta 先使用 `write_run_memory` 总结上一轮，读回最近一条及最多两条历史经验，再查看最多三条共享经验。随后用 `plan_next` 提交建议、预期变化、采纳的经验和依据。空的 `shared_memory_id` 等同于省略，非空 ID 必须来自本次检索。Task 收到上一轮完整记忆及这条策略。M-final 在 `finish_experiment` 中提交末轮总结，宿主在选模完成后保存。两个库各有独立的三条上限。
+Meta 先使用 `write_run_memory` 总结上一轮，读回最近一条及最多两条历史经验，再查看最多三条共享经验。随后用 `plan_next` 提交建议、预期变化、采纳的经验和依据。空的 `shared_memory_id` 等同于省略，非空 ID 必须来自本次检索。获调度的执行者收到上一轮完整记忆及这条策略。M-final 在 `finish_experiment` 中提交末轮总结，宿主在选模完成后保存。两个库各有独立的三条上限。
 
 实验内库保留首个有效基线、同条件最优记录、误差变化至少 5% 的尝试和异常案例。其他轮次仍可在下一轮交接时读取。共享库另外核对证据和复用条件，按科研问题、起始条件和实际改动合并。原始运行记录和各轮记忆在 `records/` 与 `memory_records/`，读写和决策记录在 `events.jsonl`，启动快照及发布版本在 `memory.json`。
 
@@ -110,9 +128,11 @@ python -B -X utf8 -m unittest discover -s tests -v
 
 M00.patch 保留历史原文，其中的 115.07 是修正体积前的记录。补丁供阅读，启动时不自动应用。两轮的训练数据和模型均有变化，原实验选权重时参考了验证结果。这些分数仅用于开发和复现，不能单独估计 Meta 的贡献。全程不开放独立 Test。
 
-`run` 中的模型与标签选择由 Agent 决定。T00 之后，Task 可以调整内部验证集。每次启动会复制当前代码到新的 Linux 工作目录。终端打印的 `Run` 路径下可查看以下文件。
+`run` 中的模型与标签选择由 Agent 决定。正式实验固定 T00 的验证集。每次启动会复制当前代码到新的 Linux 工作目录。终端打印的 `Run` 路径下可查看以下文件。
 
 - `summary.json` 的 `failure_records` 汇总出错阶段、简要原因和后续修复方案。`recovered_rounds` 统计收到修复方案后正常完成并取得有效评分的轮次。原失败轮次仍列在 `incomplete_rounds`。用 `research_status` 和 `attempted_task_runs` 判断调度是否走到末轮。
+- `records/Dxx.json` 保存 Data 执行轨迹。发生选样时，`sessions/Dxx/selection.json` 保存 ID 清单、策略、随机种子和账本查询编号。
+- `sessions/Txx/data_report.json` 保存角色调度、数据处理和回归器版本、特征指纹与探测宽度、训练集哈希和分组误差。基线和购入新标签后附数据画像。相同证据进入本轮记忆的 `data_execution`。
 - `summary.json` 的 `valid_rounds` 统计有合格评分的轮次，`autonomous_rounds` 统计正常完成且本轮 Task 和前置 Meta 均未使用兜底的轮次。`fallback_count` 统计兜底阶段数，`fallback_stages` 记录阶段、来源和原因。
 - `summary.json` 的 `host_evaluation_rounds` 统计宿主评测获得有效评分的轮次。每轮的 `task_execution` 分别记录策略执行和评测状态，以及父产物、评测产物、模型和数据变化。只有各轮通过执行检查、Meta 完成有效选模且运行无错误时，才以 `completed` 和退出码 0 结束。
 - `reused_model_rounds` 和 `reused_model_count` 单独记录沿用父模型的轮次和数量。对应事件为 `model_reused`。模型和数据均相同时，保留评分供复核，跳过改善率和共享经验统计。
@@ -121,7 +141,7 @@ M00.patch 保留历史原文，其中的 115.07 是修正体积前的记录。�
 
 ## 从哪里改
 
-[Task](agent/task/prompt.txt) 和 [Meta](agent/meta/prompt.txt) 的 `entry.py` 与 `tools.py` 定义流程和工具。默认固定 Meta，允许它修改 Task。使用 `--mode coevolve --rounds 3` 可以允许 Meta 更新自身。
+参见 [Data](agent/data/prompt.txt)、[Task](agent/task/entry.py) 和 [Meta](agent/meta/research.txt)。Data 与 Task 共用会话驱动，各有独立的工具、目录和上下文。默认固定 Meta，允许它修改 Task。使用 `--mode coevolve --rounds 3` 可以允许 Meta 更新自身。
 
 [输出约定](runtime/benchmarks/naturebench_active/adapters/nanoparticle.py) 要求每条记录返回一个 `{"target": 数值}`。目标为 `log10(100 + I)`，I 为光谱中满足 `300 < |x| < 450` 的 y 之和。预测时只有结构信息。球壳的体积为 `4π/3 × (外半径³ − 内半径³)`，最内层的内半径为 0。
 

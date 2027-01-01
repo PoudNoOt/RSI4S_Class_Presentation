@@ -8,8 +8,13 @@ from protocol import get_tooluse_prompt, parse_response
 def step(state, context, response):
     if not state:
         template = Path(__file__).with_name('prompt.txt').read_text()
+        if context.get("data_agent") and context.get("kind") == "task":
+            template = ("You are Task, the predictor author. Read the model, then use write_model to edit "
+                        "the predictor section only. Use features(records) in fit and predict, _label_target "
+                        "for training, preserve output format and return a concise handoff. np and json "
+                        "are already imported. Never purchase labels or run training. Inputs: {inputs}")
         instruction = template.replace('{repo_path}', context.get('repo_path', '<development repository>'))
-        inputs = {key: context[key] for key in ('task_id', 'task', 'problem_path', 'workspace', 'agent_source_dir', 'output_dir', 'annotation', 'baseline', 'memory', 'strategy')
+        inputs = {key: context[key] for key in ('task_id', 'task', 'problem_path', 'workspace', 'agent_source_dir', 'output_dir', 'annotation', 'baseline', 'memory', 'strategy', 'round_plan', 'data_execution', 'profile')
                   if key in context}
         if context.get('repair_plan'):
             inputs['repair_plan'] = context['repair_plan']
@@ -17,7 +22,7 @@ def step(state, context, response):
                             'implement the original strategy together with the proposed correction, '
                             'and report the edit and any remaining blocker.')
         strategy = context.get('memory', {}).get('strategy') or context.get('strategy') or {}
-        if (context.get('repair_plan') or {}).get('original_action', strategy.get('action')) == 'features':
+        if not context.get('data_agent') and (context.get('repair_plan') or {}).get('original_action', strategy.get('action')) == 'features':
             instruction += ('\nWhen the inherited model defines features, implement the feature change in '
                             'that function or a dependency it uses. A regressor-only edit cannot satisfy this plan.')
         instruction = instruction.replace('{inputs}', json.dumps(inputs, ensure_ascii=False))

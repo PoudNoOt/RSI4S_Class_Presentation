@@ -53,6 +53,8 @@ def describe(context=None):
                     tool['description'] += ' Include memory for the last Task. The host saves it after selection.'
         return history + history_file_tools() + [read_result_info(), time_info()] + [t for t in evidence
             if t['name'] in ('select_final_artifact', 'finish_experiment')]
+    if context.get('data_agent'):
+        evidence = [t for t in evidence if t['name'] != 'query_labels']
     artifact_tools = [t for t in history if t['name'] == 'read_artifact']
     return (memory_tools(context) + [bash_info(), editor_info(), read_result_info(), time_info()]
             + artifact_tools + history_file_tools() + [t for t in evidence

@@ -66,7 +66,7 @@ def model_edit_error(action, parent, result, *, original_parent=None):
     origin = original_parent if original_parent is not None else parent
     if not current:
         return "Save a complete model.py with write_model before handoff."
-    if action in ("features", "model", "combined") and current in (
+    if action in ("features", "pipeline", "model", "combined") and current in (
             parent.get("model_fingerprint"), origin.get("model_fingerprint")):
         return f"Apply the Meta {action} strategy in model.py. Formatting alone does not change the model."
     if action == "features" and origin.get("feature_fingerprint") and (

@@ -6,6 +6,9 @@ from toolkit.evidence import tools as evidence_tools
 
 
 def describe(context=None):
+    if (context or {}).get('data_agent'):
+        from toolkit.sections import source_tools
+        return [read_result_info(), time_info(), *source_tools('task')]
     annotation=(context or {}).get('annotation') or {}
     evidence = evidence_tools('task', annotation.get('protocol')) if annotation else []
     if (context or {}).get('baseline'):

@@ -8,6 +8,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from rsi.data_agent import DATA_OPS, assemble, check_edits, route, versions
+from benchmarks.naturebench_active.data_analysis import profile, select_batch
 from rsi.api import BudgetExceeded, APIOutputTruncated, APIRequestError, APIContextExceeded
 from rsi.agent_sources import source_revision
 from rsi.chain import DISTILLATION_SECONDS, check_bundle, distillation_timing, render_experience, sha256_text
@@ -342,7 +344,7 @@ class Session:
         limit = (meta_selection_seconds(self.config) if selection_only else
                  self.config.get('chain_distillation_seconds', DISTILLATION_SECONDS) if distillation else None)
         if not (selection_only or distillation):
-            limit, calls = ((TASK_STAGE_SECONDS, TASK_STAGE_CALLS) if kind == 'task'
+            limit, calls = ((TASK_STAGE_SECONDS, TASK_STAGE_CALLS) if kind in ('task', 'data')
                             else (META_STAGE_SECONDS, META_STAGE_CALLS))
             max_calls = min(max_calls, calls) if max_calls is not None else calls
         self.selection_only = selection_only
@@ -369,6 +371,15 @@ class Session:
     def _run(self, kind, identity, meta_version, run_id, context, max_calls, artifact_parent, allow_meta):
         phase = ('final_selection' if self.selection_only else 'chain_distillation' if self.distillation else
                  ('task_execution' if kind == 'task' else 'evolution'))
+        split = bool(context.get('data_agent'))
+        round_plan = context.get('round_plan', {})
+        data_info = dict(context.get('data_execution', {}))
+        before = {}
+        original_sections = {}
+        selection = {}
+        if kind == 'data':
+            phase = 'data_execution'
+        skip_task = split and kind == 'task' and 'task' not in round_plan['agents']
         base = self.directory / run_id
         base.mkdir(parents=True, exist_ok=False)
         workspace = base / 'workspace'
@@ -421,6 +432,13 @@ class Session:
             problem = model_edit_error(required, reference, inspect_model(), original_parent=original_parent)
             if problem:
                 raise ValueError(problem)
+            if split and repair.get('required_sections'):
+                current_sections = versions(workspace)
+                for section in repair['required_sections']:
+                    if original_sections.get(section) == current_sections[section]:
+                        raise ValueError(f'Repair must implement the original {section} edit')
+            if split and not skip_task and before and versions(workspace)['predictor'] == before['predictor']:
+                raise ValueError('Task must implement a substantive predictor edit. Use write_model.')
 
         def evaluate_submission():
             nonlocal baseline_source
@@ -500,7 +518,7 @@ class Session:
             # Even a deadline reached during setup must leave a checkout to transfer.
             if not self.distillation:
                 self.check_start_time(kind)
-            if hasattr(self.client, 'ensure_running'):
+            if not skip_task and hasattr(self.client, 'ensure_running'):
                 self.client.ensure_running(self.remaining())
             if self.memory and not self.distillation:
                 memory_context = self.memory.context(kind, run_id)
@@ -529,19 +547,25 @@ class Session:
                                 self.journal, identity, self.remaining,
                                 attribution=dict(run_id=run_id, agent_kind=kind, phase=phase),
                                 mutable_source=kind == 'task')
-            if kind == 'task':
+            if kind in ('task', 'data'):
                 strategy = (context.get('memory', {}).get('strategy') or context.get('strategy') or {})
-                action = strategy.get('action', action)
+                action = round_plan.get('action', strategy.get('action', action))
                 if artifact_parent or repair.get('original_parent'):
                     scores = {e['artifact']: e for r in self.store.records() for e in r.get('evaluations', [])}
                     reference = scores.get(artifact_parent, {})
                     if repair.get('original_parent'):
                         original_parent = scores[repair['original_parent']]
+                        if split and repair.get('required_sections'):
+                            original_sections = versions(self.store.artifact(
+                                repair['original_parent'], deadline=time.monotonic()+self.remaining())['workspace'])
                 if artifact_parent:
                     artifact = self.store.artifact(artifact_parent, deadline=time.monotonic()+self.remaining())
                     parent_workspace = artifact['workspace']
                     self.check_start_time(kind)
-                    run_io('copy', time.monotonic()+self.remaining(), source=artifact['workspace'], target=str(workspace))
+                    inherited = parent_workspace
+                    if kind == 'task' and data_info.get('status') == 'finished':
+                        inherited = self.directory / data_info['stage'] / 'workspace'
+                    run_io('copy', time.monotonic()+self.remaining(), source=str(inherited), target=str(workspace))
                 else:
                     workspace.mkdir()
                 self.journal.add('artifact_reuse', run_id=run_id, artifact_parent=artifact_parent,
@@ -556,6 +580,18 @@ class Session:
                         raise ValueError(written['error'])
                     demo_hash = written['sha256']
                     self.journal.add('baseline_seeded', run_id=run_id, **written)
+                if split:
+                    if not artifact_parent and run_id != 'T00':
+                        raise ValueError('A routed round requires a parent artifact')
+                    if data_info.get('status') not in (None, 'skipped', 'finished'):
+                        raise ValueError('Data stage failed: ' + str(data_info.get('error') or data_info['status']))
+                    before = versions(workspace)
+                    if kind == 'data' or run_id == 'T00':
+                        context = {**context, 'profile': profile(self.evaluation.evidence.pool)}
+                    if kind == 'task':
+                        data_info.setdefault('before', before)
+                        if run_id == 'T00':
+                            data_info.update(profile=context['profile'], status='baseline')
             else:
                 if hasattr(self.evaluation, 'evidence') and not self.distillation:
                     _, candidates = self.evaluation.selection_candidates(self.store.records())
@@ -616,6 +652,9 @@ class Session:
                                      'visible_research_runs': visible}))
             else:
                 timing = stage_timing(self.config, kind, run_id)
+            if split and kind in ('data', 'task'):
+                timing = ('All stages share the research clock. Use your permitted tools and return a concise '
+                          'handoff. The host runs one evaluation after all scheduled edits.')
             experience = (render_experience(self.inherited_experience)
                           if self.inherited_experience and phase in ('task_execution', 'evolution') else None)
             prompt_context = PromptContext(timing, self.resources(max_calls), tool_results,
@@ -626,7 +665,12 @@ class Session:
             self.journal.add('session_start', run_id=run_id, agent_kind=kind, version=identity, meta_version=meta_version,
                              max_calls=max_calls, max_tool_calls=None, visible_history=visible,
                              session_info=self.session_info, phase=phase, context_policy=policy)
-            for turn in itertools.count():
+            if skip_task:
+                check_task_submission()
+                summary = 'Host evaluated the unchanged demo.' if run_id == 'T00' else data_info.get('summary')
+                status = 'finished'
+                self.journal.add('task_skipped', run_id=run_id, reason='No predictor edit scheduled')
+            for turn in (() if skip_task else itertools.count()):
                 if not self.post_research and (self.evaluation.remaining() <= 0 or self.evaluation.state.should_skip):
                     raise BudgetExceeded('Shared solve time exhausted or official skip requested')
                 if self.remaining() <= 0:
@@ -655,6 +699,12 @@ class Session:
                     # host finalization do not count as Agent tool calls.
                     self.tool_calls += 1
                 allowed = TASK_OPS if kind == 'task' else META_OPS
+                if kind == 'data':
+                    allowed = DATA_OPS
+                if split:
+                    allowed = allowed - {'query_labels', 'request_labels', 'select_validation'}
+                    if kind == 'meta':
+                        allowed = (allowed - {'submit_candidate'}) | {'plan_next'}
                 if context.get('final_selection_only'):
                     allowed = FINAL_SELECTION_OPS
                 elif self.distillation:
@@ -748,7 +798,25 @@ class Session:
                         if op == 'write_run_memory':
                             response = self.memory.write_round({k: v for k, v in request.items() if k != 'op'}, run_id)
                         elif op == 'plan_next':
-                            proposed = self.memory.plan({k: v for k, v in request.items() if k != 'op'}, writer=run_id)
+                            fields = {k: v for k, v in request.items() if k != 'op'}
+                            routing = {}
+                            if split:
+                                prior = context['completed_plan'] if context.get('failure_report', {}).get('needs_repair') else None
+                                if prior:
+                                    prior = {**prior, 'labels_added': context['labels_added']}
+                                routing = route(fields, self.evaluation.annotation_status()['annotations_remaining'], prior)
+                                fields.pop('agents', None)
+                                fields.pop('label_budget', None)
+                            if self.memory:
+                                proposed = self.memory.plan(fields, writer=run_id)
+                            else:
+                                from rsi.memory_policy import check_plan
+                                fields.setdefault('action', 'repair')
+                                fields.setdefault('problem', 'Repair failed round')
+                                fields.setdefault('hypothesis', 'Fix the reported failure')
+                                fields.setdefault('expected', 'unknown')
+                                proposed = check_plan({**fields, 'memory_id': 'none'}, set())
+                            proposed.update(routing)
                             publish_successors(proposed['strategy'])
                             plan = proposed
                             summary = plan['strategy']
@@ -769,12 +837,27 @@ class Session:
                             response = development.editor({k: v for k, v in request.items() if k != 'op'},
                                                           min(30, self.remaining()))
                             stdout_path = response.get('log')
-                        elif op == 'read_model':
+                        elif op == 'select_samples':
+                            if selection or not self.has_baseline or not round_plan.get('label_budget'):
+                                raise ValueError('No authorized Q batch remaining in this round')
+                            evidence = self.evaluation.evidence
+                            ids, info = select_batch(evidence.pool, request, round_plan['label_budget'])
+                            receipt = evidence.query(ids, actor='data', reason=request['reason'], run_id=run_id,
+                                                     deadline=time.monotonic()+self.remaining())
+                            selection = dict(**info, query_id=receipt['query_id'], reason=request['reason'][:400],
+                                             labels_added=receipt['newly_annotated'])
+                            write_json(base / 'selection.json', dict(**selection, sample_ids=ids))
+                            response = selection
+                        elif op in ('read_model', 'read_pipeline'):
                             response = read_text(safe_path(workspace, 'model.py'), request.get('offset', 0),
                                                  request.get('limit', 16000), deadline=time.monotonic()+self.remaining())
-                        elif op == 'write_model':
+                        elif op in ('write_model', 'write_pipeline'):
+                            if split and round_plan['action'] == 'labels':
+                                raise ValueError('Preserve code for labels-only experiments')
+                            lines = (assemble(workspace, kind, request.get('source_lines'), request.get('old'),
+                                              request.get('new')) if split else request['source_lines'])
                             response = run_io('write_model', time.monotonic()+self.remaining(),
-                                              workspace=str(workspace), source_lines=request['source_lines'])
+                                              workspace=str(workspace), source_lines=lines)
                             if not response.get('error'):
                                 model_diff = None
                         elif op in ALL_EVIDENCE_OPS:
@@ -790,6 +873,10 @@ class Session:
                                 ids = path.read_text().splitlines()
                             response = self.evaluation.evidence_dispatch(op, {**request, 'sample_ids': ids},
                                 kind, run_id, self.remaining(), tool_call=self.tool_calls)
+                            if split and op == 'fetch_data':
+                                for row in response.get('records', []):
+                                    if row.get('role') != 'train':
+                                        row['label'] = None
                             if (kind == 'task' and op == 'request_labels'
                                     and response.get('status') == 'pending_meta_decision'
                                     and not response.get('error')):
@@ -873,14 +960,20 @@ class Session:
                                 experiment_finished = True
                                 status, summary = 'finished', request['reason']
                         elif op == 'finish':
-                            if kind == 'task':
+                            if kind == 'data':
+                                check_edits(round_plan, before, versions(workspace), bool(selection))
+                                if round_plan['action'] == 'features':
+                                    problem = model_edit_error('features', reference, inspect_model())
+                                    if problem:
+                                        raise ValueError(problem)
+                            elif kind == 'task':
                                 check_task_submission()
                             elif context.get('final_selection_only'):
                                 if (not getattr(self.evaluation, 'meta_selection', None)
                                         and not self.finish_without_submission(request.get('summary'), identity, run_id, phase)):
                                     raise ValueError('Select a validated artifact before finishing final review')
                             elif kind == 'meta':
-                                if self.memory and not self.distillation:
+                                if (self.memory or split) and not self.distillation:
                                     raise ValueError('Use write_run_memory, then plan_next to finish this Meta stage')
                                 publish_successors(request.get('summary', ''))
                             summary = request.get('summary', '')
@@ -1021,6 +1114,20 @@ class Session:
                       'session_info': self.session_info,
                       'tool_calls': self.tool_calls, 'max_tool_calls': None,
                       'api_calls': calls, 'wall_seconds': time.monotonic() - begin}
+            if split and kind == 'meta':
+                record['round_plan'] = plan
+            if kind == 'data':
+                from rsi.memory import stage_cost
+                data_info = dict(stage=run_id, status=status, error=error, summary=str(summary or '')[:800],
+                                 labels_added=selection.get('labels_added', 0), selection=selection,
+                                 before=before, cost=stage_cost(record),
+                                 operations=[e['request'].get('op') for e in trace])
+                if selection:
+                    try:
+                        data_info['profile'] = profile(self.evaluation.evidence.pool)
+                    except Exception as exc:
+                        data_info['profile_error'] = str(exc)[:240]
+                record['data_execution'] = data_info
             if kind == 'task':
                 model_diff = model_diff or dict(status='unavailable', parent_artifact=artifact_parent,
                                                patch='', truncated=False)
@@ -1028,6 +1135,18 @@ class Session:
                 execution = execution_evidence(action, reference, result, required_action=repair.get('original_action'),
                                                original_parent=original_parent)
                 execution['strategy_executed'] = execution['strategy_executed'] and status == 'finished'
+                if split:
+                    after = versions(workspace) if before else {}
+                    initial = data_info.get('before', {})
+                    data_info.update(after=after, agents=round_plan['agents'], task_skipped=skip_task,
+                                     grouped_errors=result.get('grouped_errors', {}),
+                                     feature_width=result.get('feature_width'),
+                                     training_hash=result.get('training_audit', {}).get('authorized_training_sha256'),
+                                     feature_version=result.get('feature_fingerprint'))
+                    for part in ('pipeline', 'predictor'):
+                        data_info[part + '_changed'] = bool(after and initial and after[part] != initial[part])
+                    record['data_execution'] = data_info
+                    write_json(base / 'data_report.json', data_info)
                 record['model_diff'] = model_diff
                 record['task_execution'] = execution
                 record['task_trace'] = [

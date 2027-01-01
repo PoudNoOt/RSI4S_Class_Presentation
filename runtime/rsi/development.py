@@ -76,6 +76,7 @@ def bash(sandbox, command, timeout):
 class Development:
     def __init__(self, config, store, base, context, gpu, source, allow_meta, experience=None):
         """`experience` is the chain notes to revise in a distillation session, else None."""
+        self.split_agents = context.get('data_agent', False)
         self.store, self.source, self.allow_meta = store, Path(source), allow_meta
         self.distillation = experience is not None
         self.current_meta = context['current_meta']
@@ -123,6 +124,9 @@ class Development:
             if context.get('memory') else
             'Return a final response with your rationale to submit the checkout as your chosen next Task.\n'
         )
+        if context.get('data_agent'):
+            submission_hint = ('Use write_run_memory before plan_next unless repairing or memory is off. '
+                               'Delegate purchases via label_budget. Keep validation fixed.\n')
         (self.public / 'README.md').write_text(distillation_readme(self.repo, allow_meta) if self.distillation else (
             '# Agent development interface\n\n'
             f'Editable checkout: {self.repo}\n'
@@ -144,7 +148,7 @@ class Development:
             'each request uses one host operation. State is passed to the next fresh process.\n'
             'Host operations: both roles llm, finish, read_tool_result, list_history, read_record, read_version, read_artifact; '
             'Task also read_model, write_model; Meta also bash, editor, create_candidate, read_file, '
-            'write_file, check_candidate, submit_candidate. llm accepts role/content messages and returns {text}.\n'
+            'write_file, check_candidate. Use the published tool schema for submission. llm accepts role/content messages and returns {text}.\n'
             'Task edits the model. The host trains and scores once at handoff. Meta interprets the results.\n'
             'read_tool_result accepts call_id, field (json or stdout), offset and limit. Only results from '
             'this session are accessible; next_offset pages through exact content. call_id identifies '
@@ -189,7 +193,7 @@ class Development:
             'Run foreground Python scripts for syntax checks and step/response replay; '
             'these local checks are not an official scientific evaluation.\n'
         ))
-        if context.get('annotation'):
+        if context.get('annotation') and not context.get('data_agent'):
             with (self.public/'README.md').open('a') as stream:
                 stream.write('\nMAT_05 evidence tools: both roles may fetch_data and annotation_status. '
                     'After a valid baseline, only Meta may query_labels and Task may request_labels. '
@@ -258,6 +262,9 @@ print(result)
             if kind != 'task' and info.get('source_run') is not None:
                 raise ValueError('Only Task may use a completed Task source archive')
             parent = info['artifact_parent']
+            if (kind == 'task' and parent is None and self.split_agents
+                    and not self.distillation and reusable_parent(self.store.records())):
+                raise ValueError('Keep a parent artifact for the next routed round')
             if parent is not None and self.distillation:
                 raise ValueError('A chain handoff carries no scientific artifacts; set artifact_parent to null')
             if parent is not None:

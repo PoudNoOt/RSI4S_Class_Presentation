@@ -89,12 +89,20 @@ class Evidence:
         return dict(request_id=query,status='pending_meta_decision',annotations_charged=0)
 
     def query(self,sample_ids,*,actor,reason,deadline=float('inf'),run_id=None):
-        if actor!='meta':raise PermissionError('Only Meta can approve annotation acquisition')
+        if actor not in ('meta', 'data'):
+            raise PermissionError('Only authorized annotation operations are allowed')
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Annotation deadline expired')
         with closing(self._connect()) as db, db:
             receipt=acquire(db,sample_ids,actor=actor,reason=reason,budget=self.manifest['annotation_budget'],
                             samples='public.samples',acquisitions='acquired',check_open=self._research)
-            db.execute('''UPDATE public.samples SET label=(SELECT label FROM reference.samples r WHERE r.sample_id=public.samples.sample_id)
+            db.execute('''UPDATE public.samples SET role=CASE WHEN role='val' THEN role ELSE 'train' END,
+                        label=(SELECT label FROM reference.samples r WHERE r.sample_id=public.samples.sample_id)
                         WHERE sample_id IN (SELECT sample_id FROM requested)''')
+            if db.execute("SELECT 1 FROM public.samples JOIN requested USING(sample_id) WHERE label IS NULL").fetchone():
+                raise ValueError('Missing reference label, purchase rolled back')
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Annotation deadline expired')
         return dict(receipt,**self.status())
 
     def select_validation(self,sample_ids,*,actor,deadline=float('inf')):

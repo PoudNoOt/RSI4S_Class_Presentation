@@ -254,6 +254,14 @@ class ActiveEvaluation(EvidenceEvaluation):
             inference_verification=dict(status='completed',source_files_sha256=digest(files),execution=inference,
                                         filesystem_policy='only unlabeled validation input and read-only fitted model'),
             fitted_artifact=dict(path=str(artifact),files=hashes))
+        for line in fitting.get('stdout', '').splitlines():
+            if line.startswith('MAT05_FEATURE_WIDTH ') and line[20:].isdigit() and len(line) < 31:
+                result['feature_width'] = int(line[20:])
+        from .data_analysis import grouped_errors
+        try:
+            result['grouped_errors'] = grouped_errors(val, predictions)
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            result['diagnostic_error'] = str(exc)[:240]
         result['scientific_signature'] = signature
         result['phase_timing'] = timing.report
         result['aggregate_scope'] += '; covers only evaluated instances in validation_coverage'

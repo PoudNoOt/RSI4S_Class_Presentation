@@ -55,6 +55,9 @@ def repair_hint(operation, error, kind):
                 'For a missing baseline use action="repair" and expected="unknown".')
     if operation == 'select_validation':
         return 'Use acquired sample IDs from samples.sqlite. The T00 validation set is already registered.'
+    if kind == 'data':
+        return ('Read the pipeline and apply an exact old/new edit within the Data section. '
+                'Use select_samples only for an authorized, unspent batch.')
     if kind == 'task':
         return ('Inspect the current source with read_model and implement the Meta strategy with write_model. '
                 'Save fit(task, records) and predict(model, records), then finish. The host runs the model.')

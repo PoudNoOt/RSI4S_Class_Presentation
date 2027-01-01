@@ -102,6 +102,7 @@ def parse_args(argv=None):
     p.add_argument('--model', choices=[MODEL, 'deepseek-flash'], default=MODEL)
     p.add_argument('--rounds', type=int, default=MAX_ROUNDS, help='Task stages including T00 (default: 40)')
     p.add_argument('--mode', choices=['fixed','coevolve'], default='fixed')
+    p.add_argument('--legacy-agents', action='store_true', help='Use the original Task/Meta workflow')
     p.add_argument('--memory-mode', choices=['off', 'run', 'both'], default='both')
     p.add_argument('--memory-root', type=Path, default=Path.home() / '.local/share/mat05-starter/memory')
     p.add_argument('--no-publish', action='store_true', help='Read the shared snapshot without publishing results')
@@ -136,7 +137,7 @@ def main():
                budget=dict(api_calls=None, api_tokens=None), api_request_timeout_seconds=600,
                api_max_retries=3, task_calls=None, meta_calls=None, max_output_tokens=MAX_OUTPUT if a.model == MODEL else 'model_max',
                tasks=['MAT_05'], rounds=a.rounds, mode=a.mode, gpu=a.gpu,
-               memory_mode=a.memory_mode, memory_root=str(a.memory_root.resolve()),
+               data_agent=not a.legacy_agents, memory_mode=a.memory_mode, memory_root=str(a.memory_root.resolve()),
                memory_snapshot=a.memory_snapshot, publish_memory=not a.no_publish,
                cpu_only=a.gpu is None, validation_only=True,
                python=sys.executable, credentials=None,

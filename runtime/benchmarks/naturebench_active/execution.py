@@ -14,6 +14,14 @@ module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.
 records=[json.loads(line) for line in Path(__RECORDS__).open()]
 if __MODE__ == 'fit':
     assert all(r.get('label') is not None for r in records)
+    if hasattr(module, 'features') and __TASK__ == 'MAT_05':
+        import numpy as np
+        # Only unlabeled records are used for this diagnostic. Stay inside the fit sandbox.
+        probe = [{k:v for k,v in r.items() if k != 'label'} for r in records[:8]]
+        matrix = np.asarray(module.features(probe), dtype=float)
+        if matrix.ndim != 2 or matrix.shape[0] != len(probe) or not matrix.shape[1] or not np.isfinite(matrix).all():
+            raise ValueError('Expected a finite, nonempty feature matrix with one row per record')
+        print('MAT05_FEATURE_WIDTH', matrix.shape[1], flush=True)
     model=module.fit(__TASK__,records)
     if __TASK__ == 'MAT_05':
         import math

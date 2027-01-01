@@ -38,11 +38,22 @@ def step(state, context, response):
         else:
             prompt = 'distill_prompt.txt' if context.get('chain_distillation') else 'prompt.txt'
             template = Path(__file__).with_name(prompt).read_text()
+            if context.get('data_agent') and not context.get('chain_distillation'):
+                template = Path(__file__).with_name('research.txt').read_text()
             instruction = template.replace('{repo_path}', context.get('repo_path', '<development repository>'))
             inputs = {key: value for key, value in context.items()
                       if key not in ('resources', 'research_budget', 'session_info', 'source_files')}
             instruction = instruction.replace('{inputs}', json.dumps(inputs, ensure_ascii=False))
-            if context.get('failure_report', {}).get('needs_repair'):
+            if context.get('data_agent') and not context.get('chain_distillation'):
+                if context.get('failure_report', {}).get('needs_repair'):
+                    instruction += (' Call plan_next directly with strategy and basis for a repair. Preserve the '
+                                    'original goal. Select the agents needed to fix it. No additional purchases.')
+                elif context.get('memory'):
+                    instruction += (' Review round_to_summarize, call write_run_memory once, then call plan_next. '
+                                    'Use shared_memory_id only for an actual retrieved match.')
+                else:
+                    instruction += ' Call plan_next directly. Memory is disabled.'
+            elif context.get('failure_report', {}).get('needs_repair'):
                 instruction += ('\nDiagnose the failure_report. Check the exact error, the last attempted change '
                                 'and any previous repair. Preserve the original strategy and give the next Task '
                                 'a specific correction. '

@@ -10,7 +10,7 @@ from rsi.common import digest
 RUN_NAME = "Run Memory Bank"
 SHARED_NAME = "Shared Task Memory Bank"
 MAX_READS = 3
-ACTIONS = ("features", "model", "labels", "validation", "repair", "combined", "other")
+ACTIONS = ("pipeline", "features", "model", "labels", "validation", "repair", "combined", "other")
 DIRECTIONS = ("decrease", "increase", "unchanged", "unknown")
 ADOPTION = ("yes", "partial", "no", "unknown")
 METRIC = "sunset_1/MSE_x1000"

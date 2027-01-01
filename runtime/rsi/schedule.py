@@ -131,6 +131,9 @@ def research_budget(config):
             'stage_counts_are_maxima': True,
             'future_stages_are_optional': True,
             'max_tool_calls_per_session': None}
+    if config.get('data_agent'):
+        result.update(data_stages=evolution_round_limit(config)-1,
+                      data_stage_calls=TASK_STAGE_CALLS, data_stage_seconds=TASK_STAGE_SECONDS)
     if 'meta_selection_seconds' in config:
         result['final_meta_selection'] = {'when': 'after_research', 'read_only': True,
             'seconds': meta_selection_seconds(config), 'time_in_research_budget': False,

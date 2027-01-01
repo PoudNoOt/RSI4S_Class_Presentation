@@ -6,11 +6,14 @@ import shutil
 
 def materialize(kind, destination):
     """Copy shared utilities and role-specific code into a self-contained seed."""
-    if kind not in ('task', 'meta'):
+    if kind not in ('task', 'meta', 'data'):
         raise ValueError('Unknown Agent kind')
     root = Path(__file__).resolve().parent
     destination = Path(destination)
     ignore = shutil.ignore_patterns('__pycache__', '*.pyc')
     shutil.copytree(root / 'shared', destination, ignore=ignore)
     shutil.copytree(root / kind, destination, dirs_exist_ok=True, ignore=ignore)
+    if kind == 'data':
+        # Share the resumable conversation driver, with independent prompts and tools.
+        shutil.copyfile(root / 'task' / 'entry.py', destination / 'entry.py')
     return destination

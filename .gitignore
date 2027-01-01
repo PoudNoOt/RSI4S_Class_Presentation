@@ -30,6 +30,7 @@ dist/
 # Data, model weights, and unfiltered outputs
 .local/
 data/
+!agent/data/
 datasets/
 runs/
 memory/

@@ -29,7 +29,7 @@ class EvidenceEvaluation(Evaluation):
         return status
 
     def evidence_dispatch(self, op, request, kind, run_id, remaining, tool_call=0):
-        allowed = {'task': TASK_OPS, 'meta': META_OPS}.get(kind, set())
+        allowed = {'task': TASK_OPS, 'meta': META_OPS, 'data': {'fetch_data', 'annotation_status'}}.get(kind, set())
         if op not in allowed:
             raise PermissionError(f'Capability denied for {kind}: {op}')
         if self.closed:

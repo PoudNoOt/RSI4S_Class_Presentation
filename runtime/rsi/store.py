@@ -148,7 +148,7 @@ class Store:
 
     def publish(self, kind, source, base=None, sources=(), author='initial', rationale='', checks=None,
                 source_run=None):
-        if kind not in ('task', 'meta'):
+        if kind not in ('task', 'meta', 'data'):
             raise ValueError('Unknown Agent kind')
         if source_run is not None:
             if kind != 'task':

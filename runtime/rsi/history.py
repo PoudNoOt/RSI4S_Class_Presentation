@@ -48,6 +48,8 @@ def publish(root, session, record):
 
     link(root/'records'/f'{run_id}.json', 'record.json', 'record')
     link(session/'context.json', 'context.json', 'context')
+    link(session/'selection.json', 'selection.json', 'q_selection')
+    link(session/'data_report.json', 'data_report.json', 'data_report')
     archive = record.get('agent_source_archive')
     if archive:
         archive = verify_task_source_archive(root, record)
