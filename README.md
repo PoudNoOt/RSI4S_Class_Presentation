@@ -67,6 +67,8 @@ Meta 使用 `plan_next` 同时提供研究假设、策略、执行者 `agents` �
 
 `Dxx` 只在需要 Data 时启动。`Txx` 始终保存本轮交接与评测结果。若未安排 Task，程序继承回归器并跳过 Task 推理。未通过提交检查的版本不训练。两个智能体都能自主写 Python，可用 `old` 和 `new` 精确替换一处，或用 `source_lines` 完整重写各自的代码段。
 
+**自动交接** 在默认三智能体模式下，第一次通过语法、代码段变化和本轮动作检查的写入直接触发交接，不再等待模型回复结束。多处修改应合并成一次完整的代码段写入。仅选样时，成功购标即交接。Data 同时负责购标和修改代码时，两项均完成才交接。若还需 Task 改预测器，宿主先把 Data 的结果交给 Task，再统一评测。通过交接不代表预测误差已经改善。
+
 **Data** 用 `read_pipeline` 和 `write_pipeline` 管理 `_label_target`、`features` 及辅助函数。画像按区域数和掺杂元素组合统计覆盖度，检查半径、浓度、光谱和重复输入。异常仅标记。宿主按区域数量和掺杂组合汇总验证误差与偏差，仅展示至少 3 条样本的组。小组结果需谨慎解释。
 
 **选样** 由 Data 调用 `select_samples`。每次获批最多执行一批，可用 `exact` 指定 ID、`random` 随机抽样、`stratified` 在区域数与元素组合分层间轮流抽取。支持 `regions`、`element` 和 `seed`。仅可选择未购买且不与验证组重叠的 Q 样本。成功扣费立即生效，后续训练失败也保留数据。修复时仅允许重试之前完全未使用的已批准批次。
@@ -82,6 +84,8 @@ Meta 使用 `plan_next` 同时提供研究假设、策略、执行者 `agents` �
 连续两次出现相同错误时提供修复提示，连续三次相同错误或单阶段累计五次错误时停止重试。
 
 每轮 Data 和 Task 分别最多使用 40 次模型调用或 600 秒，常规 Meta 最多使用 30 次调用或 300 秒，先到为准。各阶段共享总预算。评测失败、达到阶段上限或进程异常时，宿主记录简要错误。只要还有轮次和预算，Meta 就能根据错误提出修改方案。
+
+**修复次数** 每个策略允许首次尝试和最多两轮修复，均计入实验总轮数。两轮修复仍失败且有剩余轮次时，宿主恢复最近一次策略检查通过且评测有效的代码版本，保留已购标签和已发生的费用。Meta 重新总结失败并制定下一项实验。原策略和最后一条修复指令经大小写、空白和末尾句号归一化后不能直接作为新策略提交。语义相似的改写仍需 Meta 判断。没有可用版本时明确报告失败。
 
 例如 T01 未获得有效评分时，M01 可以直接调用 `plan_next`，用 `basis` 说明故障，用 `strategy` 给出修改步骤。宿主优先将失败快照交给 T02 修复，Meta 也可以选择其他父版本。修复计划沿用原策略和起点，`task_execution.required_action` 记录实际验收的动作。连续修复时仍须满足原要求并获得有效评分，才计入 `recovered_rounds`。只有通过验证的产物才可用于最终选模。如果 Meta 进程崩溃或达到重试上限，宿主保留已核验的 Task 版本并提供修复步骤。
 
@@ -131,6 +135,7 @@ M00.patch 保留历史原文，其中的 115.07 是修正体积前的记录。�
 `run` 中的模型与标签选择由 Agent 决定。正式实验固定 T00 的验证集。每次启动会复制当前代码到新的 Linux 工作目录。终端打印的 `Run` 路径下可查看以下文件。
 
 - `summary.json` 的 `failure_records` 汇总出错阶段、简要原因和后续修复方案。`recovered_rounds` 统计收到修复方案后正常完成并取得有效评分的轮次。原失败轮次仍列在 `incomplete_rounds`。用 `research_status` 和 `attempted_task_runs` 判断调度是否走到末轮。
+- `events.jsonl` 中的 `automatic_handoff` 表示代码或选样通过交接检查。`strategy_exhausted` 表示已用完修复次数，`strategy_rollback` 给出回退的产物。`summary.json` 的 `exhausted_strategies` 列出触发上限的轮次。回退不会抹去失败轮次，整场状态仍可能是 `incomplete`。
 - `records/Dxx.json` 保存 Data 执行轨迹。发生选样时，`sessions/Dxx/selection.json` 保存 ID 清单、策略、随机种子和账本查询编号。
 - `sessions/Txx/data_report.json` 保存角色调度、数据处理和回归器版本、特征指纹与探测宽度、训练集哈希和分组误差。基线和购入新标签后附数据画像。相同证据进入本轮记忆的 `data_execution`。
 - `summary.json` 的 `valid_rounds` 统计有合格评分的轮次，`autonomous_rounds` 统计正常完成且本轮 Task 和前置 Meta 均未使用兜底的轮次。`fallback_count` 统计兜底阶段数，`fallback_stages` 记录阶段、来源和原因。

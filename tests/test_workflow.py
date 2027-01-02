@@ -592,7 +592,144 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual((data["pipeline_changed"], data["predictor_changed"]), flags)
         self.assertEqual(records["T04"]["execution"]["labels_added"], 2)
         self.assertTrue(records["T04"]["task_execution"]["training_changed"])
-        self.assertEqual(records["T03"]["cost"]["calls"], 4)
+        self.assertEqual(records["T03"]["cost"]["calls"], 2)
+        self.assertEqual([e["run_id"] for e in events if e["event"] == "automatic_handoff"],
+                         ["D01", "T02", "D03", "T03", "D04"])
+        self.assertEqual(records["T01"]["data_execution"]["successful_writes"], 1)
+
+    def test_combined_data_handoff_waits_for_both_operations(self):
+        from test_data_agent import RoutedModel, PoolEvaluation
+
+        class Combined(RoutedModel):
+            plans = [("combined", ["data"])]
+            purchase_first = False
+
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                if kind == "data":
+                    history = self.prompts.setdefault("D01", [])
+                    history.append(messages)
+                    self.budget.calls += 1
+                    assert len(history) <= 2
+                    if self.purchase_first == (len(history) == 1):
+                        name, args = "select_samples", dict(method="random", count=2, reason="coverage")
+                    else:
+                        name, args = "write_pipeline", dict(old="F.append(f)", new="F.append(f + [rout])")
+                    return json.dumps({"tool_name": name, "tool_input": args})
+                reply = json.loads(super().complete(messages, kind, identity, remaining, **kwargs))
+                if reply.get("tool_name") == "plan_next":
+                    reply["tool_input"]["label_budget"] = 2
+                return json.dumps(reply)
+
+        for first in (True, False):
+            with self.subTest(purchase_first=first):
+                Combined.purchase_first = first
+                result, records, events = self.run_fixture(2, Combined, PoolEvaluation, data_agent=True)
+                self.assertEqual(result["completed_task_runs"], 2)
+                self.assertTrue(records["T01"]["execution"]["combined"])
+                self.assertEqual(records["T01"]["cost"]["calls"], 2)
+                self.assertEqual(sum(e["event"] == "automatic_handoff" for e in events), 1)
+
+    def test_task_format_only_edit_does_not_trigger_handoff(self):
+        from test_data_agent import RoutedModel, PoolEvaluation
+
+        class FormatFirst(RoutedModel):
+            plans = [("model", ["task"])]
+
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                if kind == "task":
+                    history = self.prompts.setdefault("T01", [])
+                    history.append(messages)
+                    self.budget.calls += 1
+                    new = "n_estimators = 600" if len(history) == 1 else "n_estimators=650"
+                    old = "n_estimators=600" if len(history) == 1 else "n_estimators = 600"
+                    return json.dumps({"tool_name": "write_model", "tool_input": dict(old=old, new=new)})
+                return super().complete(messages, kind, identity, remaining, **kwargs)
+
+        result, records, events = self.run_fixture(2, FormatFirst, PoolEvaluation, data_agent=True)
+        self.assertEqual(result["completed_task_runs"], 2)
+        self.assertEqual(records["T01"]["cost"]["calls"], 2)
+        self.assertEqual(sum(e["event"] == "automatic_handoff" for e in events), 1)
+        self.assertIn("Formatting alone", records["T01"]["task_trace"][0]["error"])
+
+    def test_repair_cap_rolls_back_and_replans(self):
+        from test_data_agent import RoutedModel, PoolEvaluation
+
+        class FailedFits(PoolEvaluation):
+            def evaluate(self, directory, timeout):
+                if directory.parents[1].name in ("T01", "T02", "T03"):
+                    raise ValueError("synthetic fit failure")
+                # The failed snapshots added features. None should survive the rollback.
+                source = (directory / "workspace/model.py").read_text()
+                assert "F.append(f)" in source
+                return super().evaluate(directory, timeout)
+
+        class Replan(RoutedModel):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if stage in ("M00", "M-final"):
+                    return super().complete(messages, kind, identity, remaining, **kwargs)
+                self.budget.calls += 1
+                index = int(stage[1:])
+                if kind == "data":
+                    old = "F.append(f)" if index == 1 else f"F.append(f + [{index-1}])"
+                    name, args = "write_pipeline", dict(old=old, new=f"F.append(f + [{index}])")
+                elif kind == "task":
+                    name, args = "write_model", dict(old="n_estimators=600", new="n_estimators=605")
+                elif stage in ("M01", "M02"):
+                    name, args = "plan_next", dict(strategy="Fix feature code", basis="failed fit")
+                else:
+                    assert "rollback_artifact" in messages[1]["content"]
+                    assert "synthetic fit failure" in messages[1]["content"]
+                    turns = self.prompts.setdefault(stage, [])
+                    turns.append(messages)
+                    if len(turns) == 1:
+                        name, args = "write_run_memory", note(index)
+                    elif len(turns) == 2:
+                        name, args = "plan_next", dict(plan(), agents=["data"])
+                    else:
+                        name, args = "plan_next", dict(plan(), action="model", agents=["task"],
+                                                       strategy="Increase GBR tree count")
+                return json.dumps({"tool_name": name, "tool_input": args})
+
+        result, records, events = self.run_fixture(5, Replan, FailedFits, data_agent=True)
+        self.assertEqual(result["incomplete_rounds"], ["T01", "T02", "T03"], result.get("error"))
+        self.assertEqual(result["exhausted_strategies"], ["T03"])
+        self.assertEqual([e["attempt"] for e in events if e["event"] == "repair_planned"], [1, 2])
+        self.assertTrue(any("exhausted its repairs" in str(e.get("response")) for e in events))
+        self.assertEqual(records["T04"]["start"]["artifact"], "T00-A0")
+        self.assertEqual(records["T04"]["decision"]["action"], "model")
+        self.assertFalse(records["T03"]["verified_evidence"])
+        self.assertEqual(records["T03"]["failure_report"]["failure_type"], "evaluation")
+
+    def test_data_partial_edit_and_cause_visible_to_meta(self):
+        from test_data_agent import RoutedModel, PoolEvaluation
+
+        class Partial(RoutedModel):
+            def complete(self, messages, kind, identity, remaining, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if stage == "D01":
+                    self.budget.calls += 1
+                    old = "100.0 + max(I, 0.0)" if not self.prompts.get(stage) else "ABSENT"
+                    self.prompts[stage] = [messages]
+                    return json.dumps({"tool_name": "write_pipeline", "tool_input":
+                                       dict(old=old, new="100.0 + max(I, 0)")})
+                if stage == "M01":
+                    self.budget.calls += 1
+                    assert "old must match exactly once" in messages[1]["content"]
+                    assert "100.0 + max(I, 0)" in messages[1]["content"]
+                    return json.dumps({"tool_name": "plan_next", "tool_input": {
+                        "strategy": "Append radius", "basis": "Wrong block"}})
+                return super().complete(messages, kind, identity, remaining, **kwargs)
+
+        result, records, events = self.run_fixture(3, Partial, PoolEvaluation, data_agent=True)
+        self.assertEqual(result["incomplete_rounds"], ["T01"])
+        self.assertEqual(result["fallback_count"], 0)
+        record = records["T01"]
+        self.assertTrue(record["data_execution"]["pipeline_changed"])
+        self.assertEqual(record["data_execution"]["model_diff"]["status"], "changed")
+        self.assertEqual(record["failure_report"]["operation"], "write_pipeline")
+        self.assertIn("old must match", record["note"]["finding"])
+        self.assertEqual(result["recovered_rounds"], 1)
 
     def test_data_repair_and_budget(self):
         from test_data_agent import RoutedModel, PoolEvaluation

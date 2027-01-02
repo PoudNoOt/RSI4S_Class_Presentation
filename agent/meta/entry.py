@@ -45,7 +45,16 @@ def step(state, context, response):
                       if key not in ('resources', 'research_budget', 'session_info', 'source_files')}
             instruction = instruction.replace('{inputs}', json.dumps(inputs, ensure_ascii=False))
             if context.get('data_agent') and not context.get('chain_distillation'):
-                if context.get('failure_report', {}).get('needs_repair'):
+                instruction += (' Inspect data_execution.model_diff, tool_errors and task_trace. A failed handoff '
+                                'or failed fit gives no evidence about prediction quality. Address its exact cause.')
+                if context.get('failure_report', {}).get('replan'):
+                    instruction += (' Two repairs failed. The host will restore rollback_artifact with all purchased '
+                                    'labels retained. Stop this strategy. Choose a different research hypothesis, '
+                                    'action or implementation. Do not retry exhausted_strategies. '
+                                    'Call write_run_memory then plan_next.' if context.get('memory') else
+                                    ' Two repairs failed. Plan a different experiment from rollback_artifact '
+                                    'directly with plan_next. Do not retry exhausted_strategies.')
+                elif context.get('failure_report', {}).get('needs_repair'):
                     instruction += (' Call plan_next directly with strategy and basis for a repair. Preserve the '
                                     'original goal. Select the agents needed to fix it. No additional purchases.')
                 elif context.get('memory'):

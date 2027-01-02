@@ -8,7 +8,7 @@ def source_tools(role):
          "input_schema": {"type": "object", "properties": {"offset": {"type": "integer"},
                                                             "limit": {"type": "integer"}}}},
         {"name": "write_" + name,
-         "description": "Replace one exact unique substring using old and new (recommended), or send "
+         "description": "The first valid complete edit triggers automatic handoff. Replace one unique substring with old and new or send "
                         "source_lines for your complete section only. Data owns everything before the "
                         "predictor marker (before def fit in demo). Task owns the predictor including fit and predict.",
          "input_schema": {"type": "object", "properties": {"old": {"type": "string"}, "new": {"type": "string"},

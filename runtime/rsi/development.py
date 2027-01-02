@@ -13,6 +13,8 @@ from rsi.store import hashes, seal
 
 def reusable_parent(records):
     """Keep a failed submission available for repair, otherwise prefer a scored snapshot."""
+    if records and records[-1].get('failure_report', {}).get('replan'):
+        return records[-1]['failure_report']['rollback_artifact']
     if records and records[-1].get('failure_report', {}).get('needs_repair'):
         for artifact in reversed(records[-1]['artifacts']):
             if 'model.py' in artifact['files']:

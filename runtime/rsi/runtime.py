@@ -20,7 +20,7 @@ from rsi.host_io import HostIODeadline, run_io
 from rsi.history import OPS as META_HISTORY, publish as publish_history
 from rsi.evaluation import valid_score
 from rsi.local_qwen import LocalQwenMemoryError
-from rsi.recovery import StageFailures, failure_report
+from rsi.recovery import StageFailures, apply_repair_limit, check_new_strategy, failure_report
 from rsi.development import Development, bash, reusable_parent
 from rsi.sandbox import Sandbox, assert_plain_tree
 from rsi.schedule import (META_STAGE_CALLS, META_STAGE_SECONDS, TASK_STAGE_CALLS, TASK_STAGE_SECONDS,
@@ -426,6 +426,19 @@ class Session:
                     reference['model_fingerprint'] = model_diff.get('parent_fingerprint')
             return model_diff
 
+        def check_data_submission():
+            required = repair.get('original_action', action)
+            # A joint labels + predictor round needs only the purchase from Data.
+            check_edits(round_plan, before, versions(workspace), bool(selection))
+            if required == 'features':
+                problem = model_edit_error('features', reference, inspect_model(), original_parent=original_parent)
+                if problem:
+                    raise ValueError(problem)
+            if (required == 'pipeline' or (required == 'combined' and 'task' not in round_plan['agents']
+                    and 'pipeline' in repair.get('required_sections', []))) and (
+                    versions(workspace)['pipeline'] == before['pipeline']):
+                raise ValueError('Apply the original pipeline change before handoff')
+
         def check_task_submission():
             """Check the submitted edit without executing scientific code or returning a score to Task."""
             required = repair.get('original_action', action)
@@ -479,6 +492,7 @@ class Session:
             # Reuse the published Task and keep the submitted model available for repairs.
             # A deadline may expire before the Meta checkout was created.
             parent = reusable_parent(self.store.records()) if self.config.get('reuse_artifacts') else None
+            parent = context.get('failure_report', {}).get('rollback_artifact') or parent
             if parent:
                 self.store.artifact(parent, deadline=time.monotonic()+self.evaluation.remaining())
             submitted['task'] = dict(version=context['current_task'], artifact_parent=parent,
@@ -492,6 +506,9 @@ class Session:
                     deadline=deadline if deadline is not None else time.monotonic()+self.remaining()):
                 info = self.store.candidates[candidate]
                 checks = self.check(candidate, context, deadline=deadline)
+                if successor_kind == 'task' and context.get('failure_report', {}).get('replan'):
+                    parent = context['failure_report']['rollback_artifact']
+                    self.store.artifact(parent, deadline=deadline or time.monotonic()+self.remaining())
                 staged.append((successor_kind, candidate, parent, info, checks))
             if self.distillation:
                 # A chain handoff is all-or-nothing: notes and final Agent sizes pass before publication.
@@ -712,6 +729,7 @@ class Session:
                 elif self.memory and kind == 'meta':
                     allowed = allowed | MEMORY_OPS
                 stdout_path = None
+                auto_submit = False
                 if op == 'tool_error':
                     # The Agent could not parse or dispatch a model reply. No tool ran.
                     response = {'error': str(request.get('error', 'Invalid tool request'))[:4000]}
@@ -800,6 +818,8 @@ class Session:
                         elif op == 'plan_next':
                             fields = {k: v for k, v in request.items() if k != 'op'}
                             routing = {}
+                            if not context.get('failure_report', {}).get('needs_repair'):
+                                check_new_strategy(fields, context.get('exhausted_strategies', []))
                             if split:
                                 prior = context['completed_plan'] if context.get('failure_report', {}).get('needs_repair') else None
                                 if prior:
@@ -860,6 +880,9 @@ class Session:
                                               workspace=str(workspace), source_lines=lines)
                             if not response.get('error'):
                                 model_diff = None
+                                if split:
+                                    # Preserve the last saved diff even if another required operation times out.
+                                    inspect_model()
                         elif op in ALL_EVIDENCE_OPS:
                             if not hasattr(self.evaluation,'evidence'):
                                 raise ValueError('Evidence tools are available only for active-label tasks')
@@ -961,11 +984,7 @@ class Session:
                                 status, summary = 'finished', request['reason']
                         elif op == 'finish':
                             if kind == 'data':
-                                check_edits(round_plan, before, versions(workspace), bool(selection))
-                                if round_plan['action'] == 'features':
-                                    problem = model_edit_error('features', reference, inspect_model())
-                                    if problem:
-                                        raise ValueError(problem)
+                                check_data_submission()
                             elif kind == 'task':
                                 check_task_submission()
                             elif context.get('final_selection_only'):
@@ -979,6 +998,20 @@ class Session:
                             summary = request.get('summary', '')
                             status = 'finished'
                             break
+                        if split and op in ('write_pipeline', 'write_model', 'select_samples') and not response.get('error'):
+                            if kind == 'task':
+                                check_task_submission()
+                                auto_submit = True
+                            elif round_plan.get('label_budget') and not selection:
+                                response = {**response, 'next_required': 'select_samples'}
+                            elif (op == 'select_samples' and repair.get('original_action', action) == 'combined'
+                                  and 'task' not in round_plan['agents'] and versions(workspace) == before):
+                                response = {**response, 'next_required': 'write_pipeline'}
+                            else:
+                                check_data_submission()
+                                auto_submit = True
+                            if auto_submit:
+                                response = {**response, 'handoff': 'automatic'}
                     except BudgetExceeded:
                         raise
                     except (ValueError, TypeError, KeyError, OSError, RuntimeError, SyntaxError) as exc:
@@ -1003,6 +1036,11 @@ class Session:
                 self.journal.add('tool_result_displayed', run_id=run_id, version=identity, **tool_metrics)
                 if stop_reason:
                     status, error = 'retry_limit', stop_reason
+                    break
+                if auto_submit:
+                    status = 'finished'
+                    summary = f'Host accepted {op} and closed {run_id} after checking the submitted change.'
+                    self.journal.add('automatic_handoff', run_id=run_id, operation=op, agent_kind=kind)
                     break
                 if handoff is not None:
                     status = 'finished'
@@ -1118,9 +1156,22 @@ class Session:
                 record['round_plan'] = plan
             if kind == 'data':
                 from rsi.memory import stage_cost
+                if model_diff is None and before and self.remaining() > 0:
+                    try:
+                        inspect_model()
+                    except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
+                        model_diff = dict(status='unavailable', error=str(exc)[:240])
+                after = versions(workspace) if before else {}
+                errors = [dict(turn=e['turn'], operation=e['request'].get('tool_name') or e['request']['op'],
+                               message=str(e['response']['error'])[:400])
+                          for e in trace if e['response'].get('error')]
                 data_info = dict(stage=run_id, status=status, error=error, summary=str(summary or '')[:800],
                                  labels_added=selection.get('labels_added', 0), selection=selection,
-                                 before=before, cost=stage_cost(record),
+                                 before=before, after=after, cost=stage_cost(record),
+                                 pipeline_changed=bool(before and before['pipeline'] != after['pipeline']),
+                                 model_diff=model_diff, tool_errors=errors[-5:],
+                                 successful_writes=sum(e['request']['op'] == 'write_pipeline' and
+                                                       'sha256' in e['response'] for e in trace),
                                  operations=[e['request'].get('op') for e in trace])
                 if selection:
                     try:
@@ -1136,7 +1187,7 @@ class Session:
                                                original_parent=original_parent)
                 execution['strategy_executed'] = execution['strategy_executed'] and status == 'finished'
                 if split:
-                    after = versions(workspace) if before else {}
+                    after = versions(workspace) if before else data_info.get('after', {})
                     initial = data_info.get('before', {})
                     data_info.update(after=after, agents=round_plan['agents'], task_skipped=skip_task,
                                      grouped_errors=result.get('grouped_errors', {}),
@@ -1145,6 +1196,9 @@ class Session:
                                      feature_version=result.get('feature_fingerprint'))
                     for part in ('pipeline', 'predictor'):
                         data_info[part + '_changed'] = bool(after and initial and after[part] != initial[part])
+                    if data_info.get('status') not in ('skipped', 'baseline', 'finished'):
+                        data_info['task_skipped'] = True
+                        data_info['feature_version'] = (data_info.get('model_diff') or {}).get('feature_fingerprint')
                     record['data_execution'] = data_info
                     write_json(base / 'data_report.json', data_info)
                 record['model_diff'] = model_diff
@@ -1161,6 +1215,8 @@ class Session:
             if not self.post_research:
                 report = failure_report(record)
                 if report:
+                    if kind == 'task' and report['needs_repair']:
+                        apply_repair_limit(report, repair, self.store.records())
                     record['failure_report'] = report
                     self.journal.add('failure_recorded', **report)
             self.store.save_record(record)

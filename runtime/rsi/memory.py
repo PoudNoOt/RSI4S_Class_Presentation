@@ -282,6 +282,10 @@ class ExperimentMemory:
         elif execution and not execution["strategy_executed"]:
             note.update(action="repair", adoption="no", change="Model code changed, but the planned action was not verified.",
                         finding=execution.get("error") or self.pending["task_error"] or "Incomplete Task handoff.")
+        report = self.pending.get("failure_report") or {}
+        if report and result["score"] is None:
+            note.update(action="repair", adoption="no", finding=report["message"],
+                        diagnosis=report["message"])
         change = {"model_change": [parent, result["model_hash"]], "labels_added": labels,
                   "model_changed": model_changed,
                   "model_reused": execution.get("model_reused", False),
@@ -302,7 +306,7 @@ class ExperimentMemory:
                              or "reproducible_failure" in result["flags"]))
         if labels and not note.get("selection"):
             verified = False
-        if execution and not execution["strategy_executed"]:
+        if execution and (not execution["strategy_executed"] or report.get("failure_type")):
             verified = False
         if result["score"] is not None and result.get("training_hash") != start.get("training_hash") and not labels:
             verified = False
@@ -434,7 +438,8 @@ class ExperimentMemory:
     def recover(self, writer, reason):
         self.save_fallback_note(writer)
         recent = self.run.read(self.latest)
-        repair = recent["result"]["score"] is None or recent.get("failure_report", {}).get("needs_repair")
+        report = recent.get("failure_report", {})
+        repair = not report.get("replan") and (recent["result"]["score"] is None or report.get("needs_repair"))
         if repair:
             strategy = ("Inspect the failure report and repair its cause. Create or correct model.py with "
                         "write_model, then submit the edits for host evaluation.")

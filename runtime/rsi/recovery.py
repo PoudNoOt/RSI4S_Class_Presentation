@@ -3,6 +3,33 @@ import re
 
 from rsi.memory_policy import error_key
 
+MAX_STRATEGY_REPAIRS = 2
+
+
+def check_new_strategy(fields, exhausted):
+    """Reject exact repeats even when the plan has a different action label."""
+    def key(text):
+        return " ".join(text.casefold().split()).rstrip(".。")
+
+    strategy = fields.get("strategy")
+    if isinstance(strategy, str) and any(key(strategy) == key(old) for old in exhausted if old):
+        raise ValueError("This strategy exhausted its repairs. Choose a different experiment.")
+
+
+def apply_repair_limit(report, repair, records):
+    """End this chain after its second failed repair, before saving the round."""
+    attempt = repair.get("attempt", 0)
+    report.update(repairs_attempted=attempt, repair_limit=MAX_STRATEGY_REPAIRS)
+    if attempt < MAX_STRATEGY_REPAIRS:
+        return
+    valid = [e["artifact"] for r in records if r["kind"] == "task" and r["status"] == "finished"
+             and r.get("task_execution", {}).get("strategy_executed")
+             for e in r["evaluations"] if e.get("valid_primary_score")]
+    report.update(needs_repair=False, replan=True, rollback_artifact=valid[-1] if valid else None,
+                  abandoned_strategy=repair.get("original_strategy"),
+                  abandoned_action=repair.get("original_action"))
+
+
 MASK_ERROR = 'only integer scalar arrays can be converted to a scalar index'
 
 
@@ -25,6 +52,18 @@ def failure_report(record):
         event = record['trace'][-1]
         if event['request']['op'] in ('finish', 'request_labels') and event['response'].get('error'):
             operation, message = event['request']['op'], event['response']['error']
+    data = record.get('data_execution') or {}
+    if task and data.get('status') not in (None, 'finished', 'baseline', 'skipped'):
+        cause = (data.get('tool_errors') or [{}])[-1]
+        operation = cause.get('operation', 'data')
+        reason = data.get('error') or data['status']
+        message = f"{data['stage']} {reason}. {operation}: {cause.get('message', 'No handoff')}"
+    elif task and not scored and not failed and status in ('retry_limit', 'call_allocation', 'stage_deadline'):
+        for event in reversed(record['trace']):
+            if event['response'].get('error'):
+                operation = event['request'].get('tool_name') or event['request']['op']
+                message = f"{status}. {operation}: {event['response']['error']}"
+                break
     if not message:
         for event in reversed(record['trace']):
             result = event['response']
@@ -39,6 +78,7 @@ def failure_report(record):
     detail = next((line for line in reversed(lines) if re.match(r'\w+(?:Error|Exception):', line)), None)
     detail = detail or (lines[0] if lines else 'No diagnostic available')
     return dict(stage=record['run_id'], status=status, operation=operation,
+                failure_type='evaluation' if failed else 'execution',
                 message=detail[:320], failed_attempts=len(failed), artifact=last.get('artifact'),
                 needs_repair=needs_repair, source_record=f"records/{record['run_id']}.json")
 

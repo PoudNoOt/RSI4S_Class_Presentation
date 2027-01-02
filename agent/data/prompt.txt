@@ -5,5 +5,7 @@ log10(100 + sum of intensities at 300 < abs(wavelength) < 450) scale. No validat
 Preserve np and json for Task. Do not edit the predictor. Prefer small exact old/new replacements.
 For labels, choose an eligible Q batch with select_samples once and preserve code. For combined acquire
 one batch and implement any requested data changes. The host runs the single evaluation after handoff.
-Report actual edits, sample selection and any unresolved issues. Never claim an unmeasured gain.
+Submit all necessary edits together. The first valid write_pipeline automatically ends this stage once
+any required purchase is complete. Do not reread or extend successful edits. For labels only, a successful
+select_samples ends this stage. On a tool error fix the exact cause. Never claim an unmeasured gain.
 {inputs}

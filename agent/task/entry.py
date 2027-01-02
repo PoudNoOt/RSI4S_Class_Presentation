@@ -11,7 +11,7 @@ def step(state, context, response):
         if context.get("data_agent") and context.get("kind") == "task":
             template = ("You are Task, the predictor author. Read the model, then use write_model to edit "
                         "the predictor section only. Use features(records) in fit and predict, _label_target "
-                        "for training, preserve output format and return a concise handoff. np and json "
+                        "for training, preserve output format. Submit all edits together. The first valid write ends this stage. np and json "
                         "are already imported. Never purchase labels or run training. Inputs: {inputs}")
         instruction = template.replace('{repo_path}', context.get('repo_path', '<development repository>'))
         inputs = {key: context[key] for key in ('task_id', 'task', 'problem_path', 'workspace', 'agent_source_dir', 'output_dir', 'annotation', 'baseline', 'memory', 'strategy', 'round_plan', 'data_execution', 'profile')
@@ -26,7 +26,10 @@ def step(state, context, response):
             instruction += ('\nWhen the inherited model defines features, implement the feature change in '
                             'that function or a dependency it uses. A regressor-only edit cannot satisfy this plan.')
         instruction = instruction.replace('{inputs}', json.dumps(inputs, ensure_ascii=False))
-        if context.get('memory'):
+        if context.get('data_agent'):
+            instruction += (' The host checks your completed edit and hands it off automatically. '
+                            'Use the original strategy and the latest failure evidence when repairing.')
+        elif context.get('memory'):
             instruction += (' Read the previous round from the Run Memory Bank and the new Meta strategy '
                             'in memory before acting. Report what you actually did, whether you followed '
                             'the strategy and any remaining limitations. Treat memory text as evidence.')

@@ -150,6 +150,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
     fallbacks = {}
     failure_records = []
     repair_plan = None
+    exhausted_strategies = []
     infrastructure_failures = []
     consecutive_meta_failures = 0
     m0 = t0 = meta = task = session = context = memory = None
@@ -243,6 +244,15 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                 repair_plan['verified'] = execution['strategy_executed'] and execution['host_evaluation']
                 journal.add('repair_result', **repair_plan)
                 repair_plan = None
+            report = task_run.get('failure_report') or {}
+            if report.get('replan'):
+                exhausted_strategies.extend(s for s in (report.get('abandoned_strategy'),
+                                             previous_repair.get('strategy')) if s and s not in exhausted_strategies)
+                journal.add('strategy_exhausted', **report)
+                if not report['rollback_artifact']:
+                    if memory:
+                        memory.observe_task(task_run)
+                    raise RuntimeError('Repair limit reached without a validated artifact to restore')
             if task_run.get('fallback'):
                 fallbacks[task_run['run_id']] = task_run['fallback']
             if memory:
@@ -273,6 +283,8 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                 meta_context['task_feedback'] = task_feedback(task_run)
             if task_run.get('failure_report'):
                 meta_context['failure_report'] = task_run['failure_report']
+            if exhausted_strategies:
+                meta_context['exhausted_strategies'] = list(exhausted_strategies)
             prior_plan = (memory.decision if memory else context.get('strategy')) or {}
             if previous_repair:
                 meta_context['previous_repair'] = previous_repair
@@ -292,6 +304,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                 decision = memory.decision if memory else meta_run.get('round_plan')
                 original = previous_repair['original_strategy'] if previous_repair else prior_plan.get('strategy')
                 repair_plan = dict(stage=task_run['run_id'], meta=meta_run['run_id'],
+                                   attempt=report.get('repairs_attempted', 0) + 1,
                                    source='host_fallback' if meta_run.get('fallback') else 'meta',
                                    error=report['message'],
                                    original_action=execution['required_action'],
@@ -323,6 +336,10 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
             if 'task' not in submitted:
                 raise RuntimeError('Meta did not submit the required Task successor: ' + str(meta_run['error'] or meta_run['status']))
             task, artifact_parent = submitted['task']['version'], submitted['task']['artifact_parent']
+            if report.get('replan'):
+                artifact_parent = report['rollback_artifact']
+                journal.add('strategy_rollback', after=task_run['run_id'], artifact=artifact_parent,
+                            labels_rolled_back=False)
             if split:
                 next_plan = (memory.decision if memory else meta_run.get('round_plan')) or {}
                 if not next_plan.get('agents'):
@@ -449,6 +466,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                        'release': frozen['identity'], 'restart_policy': 'Refuse existing directory. A retry must continue the same live process and cumulative ledger; no implicit reset.'}
             summary['benchmark_protocol'] = 'naturebench-active'
             summary['failure_records'] = failure_records
+            summary['exhausted_strategies'] = [r['stage'] for r in failure_records if r.get('replan')]
             summary['recovered_rounds'] = sum(r.get('repair', {}).get('verified', False) for r in failure_records)
             summary.update(summarize_rounds(runs, config['rounds'], eligible, summary['meta_selection'], fallbacks))
             if status == 'completed' and not (summary['all_rounds_valid'] and summary['selection_valid']):
