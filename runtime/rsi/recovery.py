@@ -2,6 +2,7 @@
 import re
 
 from rsi.common import digest
+from rsi.research import intent
 
 from rsi.memory_policy import error_key
 
@@ -52,6 +53,12 @@ def fallback_plan(context, source, reason, attempted):
     options.sort(key=lambda item: item[0] == avoid)
     for action, anchor, strategy in options:
         if anchor not in source or strategy in attempted:
+            continue
+        if anchor == "conc_sum" and re.search(r"""conc_sum\[['"](?:Er|Yb)['"]\]\s*\*\s*conc_sum""", source):
+            continue
+        candidate = intent(dict(strategy=strategy, agents=["data" if action == "features" else "task"]))
+        if any(all(candidate[k] == old[k] for k in ("research_object", "operation", "target"))
+               for old in context.get("exhausted_intents", [])):
             continue
         try:
             check_new_strategy({"strategy": strategy}, context.get("exhausted_strategies", []))

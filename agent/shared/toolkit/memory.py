@@ -40,6 +40,11 @@ def tools(context):
                    "description": '["data"], ["task"] or ["data","task"] in execution order'},
         "label_budget": {"type": "integer", "description": "Maximum new Q labels, default 0"},
     } if context.get("data_agent") else {}
+    if context.get("data_agent"):
+        strategy.update(operation=_text("Concrete intervention, e.g. change_tree_depth"),
+                        target=_text("Scientific target or parameter, e.g. gbr_d5.max_depth"),
+                        parent_artifact=_text("Optional eligible starting artifact. Explain choice in basis."),
+                        sampling_rationale=_text("When requested, weigh Q sampling against the proposed edit."))
     strategy.update(routing)
     if context.get("failure_report", {}).get("needs_repair"):
         return [{"name": "plan_next",
@@ -68,7 +73,7 @@ def tools(context):
                          "If no valid baseline exists use action=repair and expected=unknown. "
                          "Compare current and historical conditions when advice conflicts."),
          "input_schema": {"type": "object", "properties": strategy,
-                          "required": [key for key in strategy if key not in ("condition_differences", "shared_memory_id", "label_budget")]}},
+                          "required": [key for key in strategy if key not in ("condition_differences", "shared_memory_id", "label_budget", "operation", "target", "parent_artifact", "sampling_rationale")]}},
     ]
     if not context.get("memory"):
         result[-1]["description"] = "Publish the next round plan directly. Memory is disabled."

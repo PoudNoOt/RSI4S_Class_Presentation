@@ -61,7 +61,8 @@ class RoutedModel(Model):
             else:
                 action, agents = self.plans[index]
                 name, args = "plan_next", dict(plan(), agents=agents, action=action,
-                                               label_budget=2 if action == "labels" else 0)
+                                               label_budget=2 if action == "labels" else 0,
+                                               sampling_rationale="Keep training fixed until the coverage experiment")
         elif len(history) > 1:
             return json.dumps({"response": "Submitted"})
         elif kind == "data" and index == 4:

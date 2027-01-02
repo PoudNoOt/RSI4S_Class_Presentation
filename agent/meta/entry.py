@@ -21,7 +21,7 @@ def step(state, context, response):
                            'fitting overlap when interpreting validation scores. '
                            'Test is unavailable.')
             instruction += ('\nVerified eligible_models (lower mse_x1000 is better within a cohort). '
-                            'Choose only a listed artifact. Never transfer a parent score to a failed round.\n'
+                            'Choose only a listed artifact. Use only that artifact actual_edit. Do not infer causation or transfer edits across artifacts.\n'
                             + json.dumps(context.get('eligible_models', []), ensure_ascii=False))
             has_candidates = context.get('final_selection_candidates', {}).get('eligible') != 0
             if not has_candidates:

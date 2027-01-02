@@ -8,6 +8,7 @@ from rsi.memory_policy import (
     ACTIONS, MAX_READS, METRIC, RUN_NAME, SHARED_NAME, check_note, check_plan, compare,
     direction, error_key, historical_noise, normalized, retrieve, valid_number,
 )
+from rsi.research import reconcile, score_card
 from rsi.memory_store import RunMemoryBank, SharedTaskMemoryBank
 
 
@@ -196,6 +197,7 @@ class ExperimentMemory:
                     item["previous_failure"] = self.errors[signature]
                     self.reproduced.add(signature)
                 self.errors[signature] = item["artifact"]
+            item["score_card"] = score_card(start, item, "best" in item["flags"])
             if item["artifact"]:
                 self.observations[item["artifact"]] = item
             attempts.append(item)
@@ -205,6 +207,7 @@ class ExperimentMemory:
                         "task_version": task["task_version"], "meta_version": task["meta_version"],
                         "status": task["status"], "task_summary": str(task.get("summary") or "")[:1500],
                         "task_error": str(task.get("error") or "")[:500],
+                        "score_card": attempts[-1]["score_card"] if attempts else task.get("score_card"),
                         "decision": self.decision, "start": start, "attempts": attempts,
                         "handoff_artifact": (task.get("handoff") or {}).get("artifact"),
                         "baseline_source": task.get("baseline_source"),
@@ -272,7 +275,7 @@ class ExperimentMemory:
         if result["artifact"]:
             note["artifact"] = result["artifact"]
         start = self.pending["start"]
-        if note["action"] == "baseline" and self.pending["stage"] != "T00" and (
+        if not self.split_agents and note["action"] == "baseline" and self.pending["stage"] != "T00" and (
                 not self.baseline or result["artifact"] != self.baseline):
             raise ValueError("baseline is only for T00 or the first verified baseline")
         parent = start.get("model_hash")
@@ -313,7 +316,13 @@ class ExperimentMemory:
             verified = False
         if result["score"] is not None and result.get("training_hash") != start.get("training_hash") and not labels:
             verified = False
-        record = {**self.pending, "note": note, "execution": change, "flags": flags,
+        issues = []
+        if self.split_agents and data and execution:
+            card = score_card(start, result, "best" in result["flags"])
+            issues = reconcile(note, data, execution, card, decision)
+            if issues:
+                verified = False
+        record = {**self.pending, "note": note, "evidence_issues": issues, "needs_review": bool(issues), "execution": change, "flags": flags,
                   "result": result, "verified_evidence": verified}
         if execution and (not model_changed or not execution["strategy_executed"]):
             # The original claim is available in the Task record, not as a fact in subsequent prompts.
@@ -328,7 +337,7 @@ class ExperimentMemory:
         if result["artifact"]:
             self.descriptions[result["artifact"]] = {k: record["note"][k] for k in ("model", "features")}
         self.journal.add("memory_written", bank=RUN_NAME, writer=writer, memory_id=self.latest,
-                         flags=record["flags"], retained=bool(record["flags"]))
+                         evidence_issues=record["evidence_issues"], flags=record["flags"], retained=bool(record["flags"]))
 
     def write_round(self, fields, writer):
         """Meta supplies the interpretation. The host supplies and checks the evidence."""
@@ -353,7 +362,7 @@ class ExperimentMemory:
         labels_left = self.evaluation.annotation_status()["annotations_remaining"]
         seconds_left = self.evaluation.remaining()
         prior = self.run.history(self.latest)
-        related = sorted((r for r in prior if r["note"]["action"] in actions),
+        related = sorted((r for r in prior if not r.get("needs_review") and r["note"]["action"] in actions),
                          key=lambda r: (normalized(r["note"]["problem"]) == normalized(problem),
                                         r["result"]["model_hash"] == current["model_hash"]), reverse=True)[:MAX_READS - 1]
         local = [self._read(row["id"], writer) for row in related]

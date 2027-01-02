@@ -19,6 +19,7 @@ from rsi.history_view import evaluation_view
 from benchmarks.naturebench_active.release import release
 from rsi.providers import API_REQUEST_TIMEOUT_SECONDS
 from rsi.reporting import token_report
+from rsi.research import parents
 from rsi.schedule import (research_budget, session_context, evolution_round_limit, meta_selection_seconds,
                           retire_stage_limits, final_inference_seconds)
 from rsi.runtime import Session
@@ -39,7 +40,7 @@ def task_context(data_dir):
 
 def task_feedback(run):
     """The same host evidence is available to Meta when the memory banks are disabled."""
-    return dict(stage=run['run_id'], data_execution=run.get('data_execution'), summary=run['summary'], task_trace=run['task_trace'],
+    return dict(stage=run['run_id'], score_card=run.get('score_card'), data_execution=run.get('data_execution'), summary=run['summary'], task_trace=run['task_trace'],
                 task_execution=run['task_execution'], model_diff=run['model_diff'],
                 evaluations=[evaluation_view(e) for e in run['evaluations']])
 
@@ -71,7 +72,7 @@ def summarize_rounds(runs, requested, eligible, review, fallbacks=None):
                            host_evaluation=evaluated, strategy_executed=executed,
                            model_reused=execution.get('model_reused', False),
                            task_execution=execution,
-                           baseline_source=run.get('baseline_source'), used_fallback=used_fallback))
+                           score_card=run.get('score_card'), baseline_source=run.get('baseline_source'), used_fallback=used_fallback))
     decision = review.get('decision') or {}
     selected = decision.get('artifact')
     selection_ok = (review.get('status') == 'finished' and
@@ -153,6 +154,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
     exhausted_strategies = []
     infrastructure_failures = []
     consecutive_meta_failures = 0
+    split = False
     m0 = t0 = meta = task = session = context = memory = None
     prior = signal.getsignal(signal.SIGTERM)
     def interrupted(signum, frame):
@@ -209,6 +211,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
             candidate = store.create(info['kind'], identity)
             session.check(candidate, context)
         artifact_parent = None
+        exhausted_intents = []
         round_plan = dict(action='baseline', agents=[], label_budget=0)
         for index in range(config['rounds']):
             if evaluation.remaining() < 1:
@@ -248,6 +251,11 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
             if report.get('replan'):
                 exhausted_strategies.extend(s for s in (report.get('abandoned_strategy'),
                                              previous_repair.get('strategy')) if s and s not in exhausted_strategies)
+                if previous_repair.get('original_intent'):
+                    exhausted_intents.append(dict(previous_repair['original_intent'],
+                                                   exhausted_after=task_run['run_id'],
+                                                   original_parent=previous_repair.get('original_parent'),
+                                                   strategy=previous_repair.get('original_strategy')))
                 journal.add('strategy_exhausted', **report)
                 if not report['rollback_artifact']:
                     if memory:
@@ -275,6 +283,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                             'meta_evolution_allowed': allow_meta,
                             'next_task_call_allocation': config.get('task_calls')}
             if split:
+                meta_context['exhausted_intents'] = list(exhausted_intents)
                 meta_context['completed_plan'] = round_plan
                 meta_context['labels_added'] = task_run['data_execution']['labels_added']
             if data_handoff:
@@ -310,6 +319,7 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                                    original_action=execution['required_action'],
                                    original_parent=execution['original_parent'],
                                    original_strategy=original,
+                                   original_intent=(previous_repair or {}).get('original_intent') or prior_plan.get('intent'),
                                    strategy=(decision or {}).get('strategy', meta_run.get('summary')))
                 if split:
                     if previous_repair:
@@ -337,7 +347,8 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                 raise RuntimeError('Meta did not submit the required Task successor: ' + str(meta_run['error'] or meta_run['status']))
             task, artifact_parent = submitted['task']['version'], submitted['task']['artifact_parent']
             if report.get('replan'):
-                artifact_parent = report['rollback_artifact']
+                artifact_parent = ((meta_run.get('round_plan') or {}).get('parent_artifact')
+                                   or report['rollback_artifact'])
                 journal.add('strategy_rollback', after=task_run['run_id'], artifact=artifact_parent,
                             labels_rolled_back=False)
             if split:
@@ -483,6 +494,8 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
             summary['failure_records'] = failure_records
             summary['exhausted_strategies'] = [r['stage'] for r in failure_records if r.get('replan')]
             summary['recovered_rounds'] = sum(r.get('repair', {}).get('verified', False) for r in failure_records)
+            if split:
+                summary.update(parents(session.candidate_table(runs, eligible)) if session else parents([]))
             summary.update(summarize_rounds(runs, config['rounds'], eligible, summary['meta_selection'], fallbacks))
             if status == 'completed' and not (summary['all_rounds_valid'] and summary['selection_valid']):
                 summary['status'] = 'incomplete'

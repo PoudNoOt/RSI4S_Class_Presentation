@@ -659,6 +659,86 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("Yb-Er", decision["strategy"])
         self.assertEqual(decision["label_budget"], 0)
 
+    def test_research_rollback_and_memory_conflicts(self):
+        from test_data_agent import RoutedModel, PoolEvaluation
+
+        class Worse(PoolEvaluation):
+            def evaluate(self, directory, timeout):
+                result = super().evaluate(directory, timeout)
+                result["raw_scores"]["sunset_1"]["MSE_x1000"] = 100 if directory.parents[1].name == "T00" else 102
+                return result
+
+        class Regress(RoutedModel):
+            def complete(self, messages, kind, *args, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if stage in ("M00", "D01", "M-final"):
+                    return super().complete(messages, kind, *args, **kwargs)
+                self.budget.calls += 1
+                if kind == "task":
+                    return json.dumps(dict(tool_name="replace_model_code",
+                                           tool_input=dict(old="F.append", new="G.append")))
+                if stage == "M04":
+                    if stage not in self.prompts:
+                        self.prompts[stage] = []
+                        return json.dumps(dict(tool_name="write_run_memory", tool_input=note(4)))
+                    return json.dumps(dict(tool_name="plan_next", tool_input=dict(
+                        plan(), agents=["task"], action="model", strategy="Increase the tree count",
+                        sampling_rationale="Keep samples fixed to isolate the new parameter")))
+                if stage == "M01":
+                    if stage not in self.prompts:
+                        self.prompts[stage] = []
+                        return json.dumps(dict(tool_name="write_run_memory", tool_input=note(
+                            1, finding="MSE decreased slightly", change="stratified sampling")))
+                    return json.dumps(dict(tool_name="plan_next", tool_input=dict(
+                        plan(), agents=["task"], action="model", strategy="Increase tree depth")))
+                return json.dumps(dict(tool_name="plan_next", tool_input=dict(
+                    strategy="Edit the predictor section", basis="target was in the wrong section")))
+
+        result, records, events = self.run_fixture(6, Regress, Worse, data_agent=True)
+        self.assertEqual(result["latest_valid_artifact"], "T01-A0")
+        self.assertEqual(result["best_valid_artifact"], "T00-A0")
+        rollback = next(e for e in events if e["event"] == "strategy_rollback")
+        self.assertEqual(rollback["artifact"], "T00-A0")
+        self.assertEqual(records["T05"]["start"]["artifact"], "T00-A0")
+        row = records["T01"]
+        self.assertTrue(row["needs_review"])
+        self.assertFalse(row["verified_evidence"])
+        self.assertEqual(row["score_card"]["direction"], "regression")
+        self.assertIn("wrong_score_direction", row["evidence_issues"])
+        self.assertIn("no_confirmed_sampling", row["evidence_issues"])
+        self.assertIn("WRONG_CODE_SECTION", records["T02"]["task_trace"][0]["error"])
+
+    def test_research_predictor_rewrite_and_parent_choice(self):
+        from test_data_agent import RoutedModel, PoolEvaluation
+
+        class Rewrite(RoutedModel):
+            def complete(self, messages, kind, *args, **kwargs):
+                stage = json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"]
+                if stage == "T02":
+                    self.budget.calls += 1
+                    ops = self.prompts.setdefault(stage, [])
+                    ops.append(messages)
+                    if len(ops) <= 3:
+                        return json.dumps(dict(tool_name=["read_full_model", "read_model_interface", "read_predictor"][len(ops)-1],
+                                               tool_input={}))
+                    source = (ROOT / "example/T00.py").read_text(encoding="utf8")
+                    source = source[source.index("def fit("):].replace("max_depth=5", "max_depth=6")
+                    return json.dumps(dict(tool_name="rewrite_model", tool_input=dict(source=source)))
+                reply = json.loads(super().complete(messages, kind, *args, **kwargs))
+                if stage == "M01" and reply.get("tool_name") == "plan_next":
+                    reply["tool_input"].update(parent_artifact="T00-A0", basis="Isolate depth from feature changes")
+                return json.dumps(reply)
+
+        result, records, events = self.run_fixture(3, Rewrite, PoolEvaluation, data_agent=True)
+        self.assertEqual(result["completed_task_runs"], 3, result.get("error"))
+        self.assertEqual(records["T02"]["start"]["artifact"], "T00-A0")
+        responses = [e["response"] for e in events if e["event"] == "agent_action" and e["run_id"] == "T02"]
+        self.assertIn("def features", responses[0]["text"])
+        self.assertTrue(responses[1]["automatic_feature_integration"])
+        self.assertNotIn("def features", responses[2]["text"])
+        self.assertIn("def fit", responses[2]["text"])
+        self.assertEqual(responses[3]["handoff"], "automatic")
+
     def test_data_task_and_joint_rounds(self):
         from test_data_agent import RoutedModel, PoolEvaluation
         result, records, events = self.run_fixture(5, RoutedModel, PoolEvaluation, data_agent=True)

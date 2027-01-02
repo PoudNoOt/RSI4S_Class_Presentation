@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from rsi.data_agent import DATA_EDITS, DATA_OPS, TASK_EDITS, assemble, check_edits, route, versions
+from rsi.data_agent import INSPECT, model_interface, read_section, DATA_EDITS, DATA_OPS, TASK_EDITS, assemble, check_edits, route, versions
 from benchmarks.naturebench_active.data_analysis import profile, select_batch
 from rsi.api import BudgetExceeded, APIOutputTruncated, APIRequestError, APIContextExceeded
 from rsi.agent_sources import source_revision
@@ -20,6 +20,7 @@ from rsi.host_io import HostIODeadline, run_io
 from rsi.history import OPS as META_HISTORY, publish as publish_history
 from rsi.evaluation import valid_score
 from rsi.local_qwen import LocalQwenMemoryError
+from rsi.research import evaluation_card, parents, planning_context, validate_plan, intent, new_evidence
 from rsi.recovery import StageFailures, apply_repair_limit, check_new_strategy, failure_report, fallback_plan
 from rsi.development import Development, bash, reusable_parent
 from rsi.sandbox import Sandbox, assert_plain_tree
@@ -205,7 +206,8 @@ class Session:
     def candidate_table(runs, eligible):
         """Bind each displayed MAT_05 score to the exact validated artifact."""
         return [dict(artifact=e['artifact'], mse_x1000=e['raw_scores']['sunset_1']['MSE_x1000'],
-                     cohort=e['validation_cohort']['sha256'], samples=e['validation_cohort']['samples'])
+                     cohort=e['validation_cohort']['sha256'], samples=e['validation_cohort']['samples'],
+                     actual_edit=run.get('data_execution', {}).get('edit_summary', '')[:240])
                 for run in runs for e in run.get('evaluations', []) if e.get('artifact') in eligible]
 
     def save_selection(self, artifact, decision, deadline):
@@ -549,6 +551,9 @@ class Session:
             attempted = {(r.get('round_plan') or {}).get('strategy') for r in self.store.records()
                          if r.get('round_plan')}
             recovery = fallback_plan(context, source, reason, attempted)
+            recovery['intent'] = intent(recovery)
+            if context.get('research', {}).get('q_pool', {}).get('assessment_required'):
+                recovery['sampling_rationale'] = 'Host fallback cannot authorize new Q labels. Retain training data.'
             if self.memory:
                 self.memory.save_fallback_note(run_id)
                 recovery.update(memory_id=self.memory.latest, round_memory_id=self.memory.latest)
@@ -668,8 +673,26 @@ class Session:
                 if hasattr(self.evaluation, 'evidence') and not self.distillation:
                     records = self.store.records()
                     eligible, candidates = self.evaluation.selection_candidates(records)
+                    rows = self.candidate_table(records, eligible)
                     if self.selection_only:
-                        context = {**context, 'eligible_models': self.candidate_table(records, eligible)}
+                        context = {**context, 'eligible_models': rows}
+                    elif split:
+                        tasks = [r for r in records if r['kind'] == 'task']
+                        coverage = next((r['data_execution']['profile'] for r in reversed(tasks)
+                                         if r.get('data_execution', {}).get('profile')), {})
+                        research = planning_context(tasks, rows, coverage,
+                                                    self.evaluation.annotation_status()['annotations_remaining'])
+                        default_parent = reusable_parent(records)
+                        research['default_parent'] = default_parent
+                        research['recent_interventions'] = [
+                            dict(stage=r['run_id'], action=r['round_plan'].get('action'),
+                                 edit=r.get('data_execution', {}).get('edit_summary', '')[:180],
+                                 labels=r.get('data_execution', {}).get('labels_added', 0))
+                            for r in tasks[-4:] if r.get('round_plan')]
+                        if default_parent:
+                            artifact = self.store.artifact(default_parent, deadline=time.monotonic()+self.remaining())
+                            research['interface'] = model_interface((Path(artifact['workspace']) / 'model.py').read_text(encoding='utf-8'))
+                        context = {**context, 'research': research}
                     context = {**context, 'final_selection_candidates': candidates,
                                'current_final_selection': getattr(self.evaluation, 'meta_selection', None)}
                 if self.selection_only:
@@ -779,7 +802,7 @@ class Session:
                 if split:
                     allowed = allowed - {'query_labels', 'request_labels', 'select_validation', 'write_model'}
                     if kind == 'task':
-                        allowed = allowed | TASK_EDITS
+                        allowed = allowed | TASK_EDITS | INSPECT | {'read_predictor'}
                     if kind == 'meta':
                         allowed = (allowed - {'submit_candidate'}) | {'plan_next'}
                 if context.get('final_selection_only'):
@@ -879,12 +902,33 @@ class Session:
                             fields = {k: v for k, v in request.items() if k != 'op'}
                             routing = {}
                             if not context.get('failure_report', {}).get('needs_repair'):
-                                check_new_strategy(fields, context.get('exhausted_strategies', []))
+                                exhausted = context.get('exhausted_strategies', [])
+                                if split and context.get('exhausted_intents'):
+                                    latest = context['exhausted_intents'][-1]
+                                    if new_evidence(fields, context['research'], latest):
+                                        exhausted = [s for s in exhausted if s != latest.get('strategy')]
+                                check_new_strategy(fields, exhausted)
                             if split:
                                 prior = context['completed_plan'] if context.get('failure_report', {}).get('needs_repair') else None
                                 if prior:
                                     prior = {**prior, 'labels_added': context['labels_added']}
                                 routing = route(fields, self.evaluation.annotation_status()['annotations_remaining'], prior)
+                                research = context['research']
+                                selected = fields.pop('parent_artifact', None)
+                                if selected:
+                                    if prior or selected not in research['eligible_parents'] or not fields.get('basis', '').strip():
+                                        raise ValueError('Choose an eligible parent with a reason in basis outside repair rounds.')
+                                    parent_info = self.store.artifact(selected, deadline=time.monotonic()+self.remaining())
+                                    research = {**research, 'interface': model_interface(
+                                        (Path(parent_info['workspace']) / 'model.py').read_text(encoding='utf-8'))}
+                                    routing['parent_artifact'] = selected
+                                routing['intent'] = validate_plan(fields, research, context.get('exhausted_intents', []), prior)
+                                for key in ('operation', 'target', 'sampling_rationale'):
+                                    if key in fields:
+                                        value = fields.pop(key)
+                                        if not isinstance(value, str) or len(value) > 800:
+                                            raise ValueError(f'Invalid {key}')
+                                        routing[key] = value
                                 fields.pop('agents', None)
                                 fields.pop('label_budget', None)
                             if self.memory:
@@ -898,6 +942,8 @@ class Session:
                                 proposed = check_plan({**fields, 'memory_id': 'none'}, set())
                             proposed.update(routing)
                             publish_successors(proposed['strategy'])
+                            if routing.get('parent_artifact'):
+                                submitted['task']['artifact_parent'] = routing['parent_artifact']
                             plan = proposed
                             summary = plan['strategy']
                             status = 'finished'
@@ -928,18 +974,24 @@ class Session:
                                              labels_added=receipt['newly_annotated'])
                             write_json(base / 'selection.json', dict(**selection, sample_ids=ids))
                             response = selection
-                        elif op in ('read_model', 'read_pipeline'):
+                        elif split and op in ('read_predictor', 'read_model', 'read_pipeline'):
+                            response = read_section(workspace, kind, request.get('offset', 0), request.get('limit', 16000))
+                        elif op == 'read_model_interface':
+                            response = model_interface((workspace / 'model.py').read_text(encoding='utf-8'))
+                        elif op in ('read_model', 'read_full_model'):
                             response = read_text(safe_path(workspace, 'model.py'), request.get('offset', 0),
                                                  request.get('limit', 16000), deadline=time.monotonic()+self.remaining())
                         elif op == 'write_model' or op in DATA_EDITS | TASK_EDITS:
                             if split:
-                                expected = {'source_lines'} if op.startswith('rewrite_') else {'old', 'new'}
+                                expected = {'old', 'new'}
+                                if op.startswith('rewrite_'):
+                                    expected = {'source'} if 'source' in request else {'source_lines'}
                                 if set(request) - {'op'} != expected:
                                     raise ValueError(f'{op} requires only {sorted(expected)}')
                             if split and round_plan['action'] == 'labels':
                                 raise ValueError('Preserve code for labels-only experiments')
                             lines = (assemble(workspace, kind, request.get('source_lines'), request.get('old'),
-                                              request.get('new')) if split else request['source_lines'])
+                                              request.get('new'), source_text=request.get('source')) if split else request['source_lines'])
                             response = run_io('write_model', time.monotonic()+self.remaining(),
                                               workspace=str(workspace), source_lines=lines)
                             if not response.get('error'):
@@ -1040,6 +1092,10 @@ class Session:
                                     break
                                 raise ValueError(comparison['error'])
                             row = next(row for row in context['eligible_models'] if row['artifact'] == decision['artifact'])
+                            if split:
+                                decision['meta_reason'] = decision['reason']
+                                decision['reason'] = (f"Selected {row['artifact']} with MSE_x1000={row['mse_x1000']}. "
+                                                      f"Recorded edit: {row['actual_edit'] or 'No added code recorded.'}")
                             decision.update(row, source='meta')
                             self.save_selection(artifact, decision, time.monotonic()+self.remaining())
                             response = dict(status='selected', **decision, comparison=comparison)
@@ -1264,7 +1320,18 @@ class Session:
                     if data_info.get('status') not in ('skipped', 'baseline', 'finished'):
                         data_info['task_skipped'] = True
                         data_info['feature_version'] = (data_info.get('model_diff') or {}).get('feature_fingerprint')
+                    data_info['features_changed'] = bool(reference.get('feature_fingerprint') and
+                        result.get('feature_fingerprint') and reference['feature_fingerprint'] != result['feature_fingerprint'])
+                    added = [line[1:].strip() for line in model_diff.get('patch', '').splitlines()
+                             if line.startswith('+') and not line.startswith('+++') and line[1:].strip()
+                             and not line[1:].strip().startswith('#')]
+                    data_info['edit_summary'] = ' | '.join(added)[:420]
                     record['data_execution'] = data_info
+                    history = self.store.records()
+                    previous = self.candidate_table(history, {e['artifact'] for r in history
+                        for e in r.get('evaluations', []) if e.get('valid_primary_score')})
+                    record['score_card'] = evaluation_card(reference, result, previous)
+                    record['round_plan'] = round_plan
                     write_json(base / 'data_report.json', data_info)
                 record['model_diff'] = model_diff
                 record['task_execution'] = execution
@@ -1282,6 +1349,11 @@ class Session:
                 if report:
                     if kind == 'task' and report['needs_repair']:
                         apply_repair_limit(report, repair, self.store.records())
+                        if split and report.get('replan'):
+                            records = self.store.records()
+                            eligible, _ = self.evaluation.selection_candidates(records)
+                            choices = parents(self.candidate_table(records, eligible))
+                            report.update(**choices, rollback_artifact=choices['best_valid_artifact'])
                     record['failure_report'] = report
                     self.journal.add('failure_recorded', **report)
             self.store.save_record(record)
