@@ -38,7 +38,7 @@ def check_text(fields, required, optional=()):
 def check_note(fields):
     required = ("problem", "action", "change", "model", "features", "finding", "adoption")
     note = check_text(fields, required, ("artifact", "diagnosis", "applicable_when", "next_action", "selection"))
-    if note["action"] not in ACTIONS or note["adoption"] not in ADOPTION:
+    if note["action"] not in (*ACTIONS, "baseline") or note["adoption"] not in ADOPTION:
         raise ValueError("Use a supported action and adoption status")
     return note
 

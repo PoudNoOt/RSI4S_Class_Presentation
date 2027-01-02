@@ -149,7 +149,7 @@ class Development:
             'entry.step(state, context, response) returns {state, request}; '
             'each request uses one host operation. State is passed to the next fresh process.\n'
             'Host operations: both roles llm, finish, read_tool_result, list_history, read_record, read_version, read_artifact; '
-            'Task also read_model, write_model; Meta also bash, editor, create_candidate, read_file, '
+            'Task also read_model and predictor editing tools; Meta also bash, editor, create_candidate, read_file, '
             'write_file, check_candidate. Use the published tool schema for submission. llm accepts role/content messages and returns {text}.\n'
             'Task edits the model. The host trains and scores once at handoff. Meta interprets the results.\n'
             'read_tool_result accepts call_id, field (json or stdout), offset and limit. Only results from '

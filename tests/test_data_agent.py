@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from test_memory import note, plan
 from test_workflow import Evaluation, Model
 from benchmarks.naturebench_active.data_analysis import grouped_errors, profile, select_batch
-from rsi.data_agent import assemble, route
+from rsi.data_agent import assemble, check_edits, route, sections, versions
 
 
 def make_pool(path):
@@ -67,11 +67,11 @@ class RoutedModel(Model):
         elif kind == "data" and index == 4:
             name, args = "select_samples", dict(method="stratified", count=2, reason="coverage")
         elif kind == "data":
-            name, args = "write_pipeline", dict(old="F.append(f)", new=f"F.append(f + [rout ** {index}])")
+            name, args = "replace_pipeline_code", dict(old="F.append(f)", new=f"F.append(f + [rout ** {index}])")
             if index == 3:
                 args["old"] = "F.append(f + [rout ** 1])"
         else:
-            name, args = "write_model", dict(old="n_estimators=600" if index == 2 else "n_estimators=601",
+            name, args = "replace_model_code", dict(old="n_estimators=600" if index == 2 else "n_estimators=601",
                                              new="n_estimators=601" if index == 2 else "n_estimators=602")
         return json.dumps({"tool_name": name, "tool_input": args})
 
@@ -132,6 +132,21 @@ class DataTests(unittest.TestCase):
         self.assertEqual(route({}, 5, dict(prior, labels_added=1))["label_budget"], 0)
         with self.assertRaises(ValueError):
             route(dict(label_budget=1), 5, prior)
+
+    def test_p0_rewrite_and_repair(self):
+        with TemporaryDirectory() as tmp:
+            demo = Path(__file__).resolve().parents[1] / "example/T00.py"
+            (Path(tmp) / "model.py").write_bytes(demo.read_bytes())
+            before = versions(tmp)
+            with self.assertRaisesRegex(ValueError, "pipeline edit"):
+                check_edits(dict(action="repair", agents=["data"]), before, before, False)
+            for role, source, anchor in zip(("data", "task"), sections(tmp), ("MAXREG = 5", "max_depth=5")):
+                with self.assertRaisesRegex(ValueError, "identical"):
+                    assemble(tmp, role, old=anchor, new=anchor)
+                with self.assertRaisesRegex(ValueError, "Formatting alone"):
+                    assemble(tmp, role, lines=source.splitlines())
+                edited = source.replace(anchor, anchor[:-1] + "4")
+                self.assertIn(edited.strip(), "\n".join(assemble(tmp, role, lines=edited.splitlines())))
 
     def test_routing_and_ownership(self):
         for agents, budget in [([], 1), (["task"], 1), (["data"], 4), (["data"], 0), (["data"], True)]:

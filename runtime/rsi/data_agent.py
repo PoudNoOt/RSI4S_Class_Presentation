@@ -5,7 +5,9 @@ from pathlib import Path
 from rsi.common import digest
 
 BOUNDARY = "# --- MAT05 predictor ---"
-DATA_OPS = {"read_pipeline", "write_pipeline", "select_samples", "fetch_data",
+DATA_EDITS = {"replace_pipeline_code", "rewrite_pipeline"}
+TASK_EDITS = {"replace_model_code", "rewrite_model"}
+DATA_OPS = DATA_EDITS | {"read_pipeline", "select_samples", "fetch_data",
             "annotation_status", "finish", "llm", "read_tool_result", "get_time"}
 
 
@@ -82,6 +84,9 @@ def assemble(workspace, role, lines=None, old=None, new=None):
     """Accept a whole section or a single exact replacement within that section."""
     data, predictor = sections(workspace)
     source = data if role == "data" else predictor
+    original = source
+    if old is not None and old == new:
+        raise ValueError("No change: old and new are identical. Submit different Python logic, not a copy.")
     if lines is not None:
         if old is not None or new is not None or not isinstance(lines, list) or not all(
                 isinstance(s, str) and "\n" not in s and "\r" not in s for s in lines):
@@ -93,6 +98,8 @@ def assemble(workspace, role, lines=None, old=None, new=None):
         raise ValueError("old must match exactly once in your section and new must be a string")
     if BOUNDARY in source or len(source.encode()) > 150000:
         raise ValueError("Invalid source boundary or size")
+    if ast.dump(ast.parse(source)) == ast.dump(ast.parse(original)):
+        raise ValueError("No change to Python logic. Formatting alone is insufficient. Change the algorithm or features.")
     if role == "data":
         data = source
     else:
@@ -116,7 +123,7 @@ def check_edits(plan, before, after, acquired):
     action = plan["action"]
     if plan.get("label_budget") and not acquired:
         raise ValueError("Select a nonempty Q batch before handoff")
-    if action in ("features", "pipeline", "other") or (action == "combined" and "task" not in plan["agents"]):
+    if action in ("features", "pipeline", "other", "repair") or (action == "combined" and "task" not in plan["agents"]):
         if before["pipeline"] == after["pipeline"]:
             raise ValueError("No substantive Data pipeline edit was saved")
     if action == "labels" and before != after:

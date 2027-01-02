@@ -20,6 +20,9 @@ def step(state, context, response):
                            'when the comparison is adequately supported. Account for recorded '
                            'fitting overlap when interpreting validation scores. '
                            'Test is unavailable.')
+            instruction += ('\nVerified eligible_models (lower mse_x1000 is better within a cohort). '
+                            'Choose only a listed artifact. Never transfer a parent score to a failed round.\n'
+                            + json.dumps(context.get('eligible_models', []), ensure_ascii=False))
             has_candidates = context.get('final_selection_candidates', {}).get('eligible') != 0
             if not has_candidates:
                 instruction += (' Return a final response explaining why there is no validated artifact '

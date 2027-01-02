@@ -2,7 +2,7 @@
 
 在 RSI4S-Bench 上预测上转换纳米颗粒的发光强度。Meta 提出科研假设，指定执行者和标签预算。Data 编辑数据处理与特征代码、从 Q 池选样。Task 编辑回归模型。宿主合并代码并训练、验证一次，Meta 根据实测结果决定下一步，最后选择验证合格的模型。
 
-默认运行 **40 轮实验（T00–T39）**，中间有 39 次 Meta 指导，最后由 M-final 选模。每次实验有独立的 **Run Memory Bank**。同一科研任务下的后续实验可以复用 **Shared Task Memory Bank** 里的经验。[设计与验收规则](docs/memory-bank.md)
+默认运行 **40 轮实验（T00–T39）**，中间有 39 次 Meta 指导，最后按有效候选数量进入选模流程。每次实验有独立的 **Run Memory Bank**。同一科研任务下的后续实验可以复用 **Shared Task Memory Bank** 里的经验。[设计与验收规则](docs/memory-bank.md)
 
 ## 运行
 
@@ -69,11 +69,13 @@ Meta 使用 `plan_next` 同时提供研究假设、策略、执行者 `agents` �
 
 **自动交接** 在默认三智能体模式下，第一次通过语法、代码段变化和本轮动作检查的写入直接触发交接，不再等待模型回复结束。多处修改应合并成一次完整的代码段写入。仅选样时，成功购标即交接。Data 同时负责购标和修改代码时，两项均完成才交接。若还需 Task 改预测器，宿主先把 Data 的结果交给 Task，再统一评测。通过交接不代表预测误差已经改善。
 
-**Data** 用 `read_pipeline` 和 `write_pipeline` 管理 `_label_target`、`features` 及辅助函数。画像按区域数和掺杂元素组合统计覆盖度，检查半径、浓度、光谱和重复输入。异常仅标记。宿主按区域数量和掺杂组合汇总验证误差与偏差，仅展示至少 3 条样本的组。小组结果需谨慎解释。
+**Data** 用 `read_pipeline`、`replace_pipeline_code` 和 `rewrite_pipeline` 管理 `_label_target`、`features` 及辅助函数。画像按区域数和掺杂元素组合统计覆盖度，检查半径、浓度、光谱和重复输入。异常仅标记。宿主按区域数量和掺杂组合汇总验证误差与偏差，仅展示至少 3 条样本的组。小组结果需谨慎解释。
 
 **选样** 由 Data 调用 `select_samples`。每次获批最多执行一批，可用 `exact` 指定 ID、`random` 随机抽样、`stratified` 在区域数与元素组合分层间轮流抽取。支持 `regions`、`element` 和 `seed`。仅可选择未购买且不与验证组重叠的 Q 样本。成功扣费立即生效，后续训练失败也保留数据。修复时仅允许重试之前完全未使用的已批准批次。
 
-**Task** 用 `read_model` 和 `write_model` 管理回归器。保留 `fit(task, records)`、`predict(model, records)` 和 Data 函数调用。两个代码段共享 `np` 和 `json`。宿主把它们保存为一个可独立评测的 `model.py`，在隔离环境内训练与预测。代码段和语法树核对验证实际编辑，科研假设是否得到支持由 Meta 结合实测结果判断。
+**Task** 用 `read_model`、`replace_model_code` 和 `rewrite_model` 管理回归器。保留 `fit(task, records)`、`predict(model, records)` 和 Data 函数调用。两个代码段共享 `np` 和 `json`。宿主把它们保存为一个可独立评测的 `model.py`，在隔离环境内训练与预测。代码段和语法树核对验证实际编辑，科研假设是否得到支持由 Meta 结合实测结果判断。
+
+局部替换只传 `old` 和 `new`，原文必须唯一匹配。整段重写只传 `source_lines`。两个智能体都能自行编写 Python。修改前后语法树一致时，宿主拒绝写入。修复轮同样检查对应代码段。两次相同请求出现相同错误时，当前阶段提前结束，中间读取文件不会重置计数。Meta 规划失败时，宿主根据已有源码提出具体对照实验，或针对原策略提供修复指令，不新增标签预算。
 
 **Meta 负责判断效果。** 每轮自动提供 `model_diff`、`task_trace`、`task_execution` 和实测评分或错误。T00 对照 Demo，后续轮次对照实际继承的模型。代码差异预览上限为 8 KiB，`truncated=true` 表示有截断。常规 Meta 和 M-final 均可用 `read_artifact` 指定产物 ID 和 `path="model.py"` 读取完整源码。
 
@@ -98,7 +100,7 @@ Meta 使用 `plan_next` 同时提供研究假设、策略、执行者 `agents` �
 | Run Memory Bank | Meta 总结每轮实测结果，宿主核对分数、产物、成本和父版本。下一轮获调度的 Data 和 Task 直接读取最近一条记忆和新策略 | 本次 `Run` 目录下的 `run_memory.sqlite` |
 | Shared Task Memory Bank | 启动时固定共享版本，实验结束后筛选并发布。单次结果为候选，多次独立验证后可标为已验证 | `~/.local/share/mat05-starter/memory/MAT_05.sqlite` |
 
-Meta 先使用 `write_run_memory` 总结上一轮，读回最近一条及最多两条历史经验，再查看最多三条共享经验。随后用 `plan_next` 提交建议、预期变化、采纳的经验和依据。空的 `shared_memory_id` 等同于省略，非空 ID 必须来自本次检索。获调度的执行者收到上一轮完整记忆及这条策略。M-final 在 `finish_experiment` 中提交末轮总结，宿主在选模完成后保存。两个库各有独立的三条上限。
+Meta 先使用 `write_run_memory` 总结上一轮，读回最近一条及最多两条历史经验，再查看最多三条共享经验。随后用 `plan_next` 提交建议、预期变化、采纳的经验和依据。空的 `shared_memory_id` 等同于省略，非空 ID 必须来自本次检索。获调度的执行者收到上一轮完整记忆及这条策略。基线总结允许 `action=baseline`，后续计划不能以此为动作。没有合格模型时不提交。仅有一个时宿主直接选用（`only_eligible`）。多个候选时 M-final 获得编号、评分和验证集信息，可通过 `finish_experiment` 选模并提交末轮总结。若选模失败，宿主在首个合格候选的同一验证集内按 MSE_x1000 最低、编号升序选取（`host_fallback`），并记录失败原因。两个库各有独立的三条上限。
 
 实验内库保留首个有效基线、同条件最优记录、误差变化至少 5% 的尝试和异常案例。其他轮次仍可在下一轮交接时读取。共享库另外核对证据和复用条件，按科研问题、起始条件和实际改动合并。原始运行记录和各轮记忆在 `records/` 与 `memory_records/`，读写和决策记录在 `events.jsonl`，启动快照及发布版本在 `memory.json`。
 

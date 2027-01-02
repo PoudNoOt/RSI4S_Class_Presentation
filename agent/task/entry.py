@@ -9,7 +9,7 @@ def step(state, context, response):
     if not state:
         template = Path(__file__).with_name('prompt.txt').read_text()
         if context.get("data_agent") and context.get("kind") == "task":
-            template = ("You are Task, the predictor author. Read the model, then use write_model to edit "
+            template = ("You are Task, the predictor author. Read the model, then use replace_model_code or rewrite_model to edit "
                         "the predictor section only. Use features(records) in fit and predict, _label_target "
                         "for training, preserve output format. Submit all edits together. The first valid write ends this stage. np and json "
                         "are already imported. Never purchase labels or run training. Inputs: {inputs}")

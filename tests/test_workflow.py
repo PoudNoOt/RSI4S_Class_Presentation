@@ -577,6 +577,88 @@ class WorkflowTests(unittest.TestCase):
             events = [json.loads(line) for line in (directory / "events.jsonl").read_text(encoding="utf-8").splitlines()]
             return result, records, events
 
+    def test_p0_baseline_and_repeated_noop_across_reads(self):
+        from test_data_agent import RoutedModel, PoolEvaluation
+
+        class Same(RoutedModel):
+            plans = [("model", ["task"])]
+
+            def complete(self, messages, kind, *args, **kwargs):
+                if kind == "task":
+                    self.budget.calls += 1
+                    if len(self.prompts.setdefault("task", [])) == 1:
+                        self.prompts["task"].append(messages)
+                        return json.dumps(dict(tool_name="read_model", tool_input={}))
+                    self.prompts["task"].append(messages)
+                    return json.dumps(dict(tool_name="replace_model_code", tool_input=dict(old="fit", new="fit")))
+                reply = json.loads(super().complete(messages, kind, *args, **kwargs))
+                if reply.get("tool_name") == "write_run_memory":
+                    reply["tool_input"]["action"] = "baseline"
+                return json.dumps(reply)
+
+        result, records, _ = self.run_fixture(2, Same, PoolEvaluation, data_agent=True)
+        self.assertEqual(records["T00"]["note"]["action"], "baseline")
+        trace = records["T01"]["task_trace"]
+        self.assertEqual(len(trace), 3, str(trace)[:500])
+        self.assertIn("identical", trace[-1]["error"])
+        self.assertFalse(records["T01"]["task_execution"]["strategy_executed"])
+        self.assertEqual(result["meta_selection"]["decision"]["source"], "only_eligible")
+        self.assertEqual(result["meta_selection"]["api_usage"]["calls"], 0)
+        self.assertIsNone(result["memory"]["pending_round"])
+        self.assertEqual(result["fallback_count"], 0)
+
+    def test_p0_bad_final_choice(self):
+        from test_data_agent import RoutedModel, PoolEvaluation
+        prompts = []
+
+        class BadFinal(RoutedModel):
+            def complete(self, messages, kind, *args, **kwargs):
+                if json.loads(messages[-1]["content"])["host_budget"]["session"]["run_id"] == "M-final":
+                    prompts.append(str(messages))
+                    self.budget.calls += 1
+                    return json.dumps(dict(tool_name="select_final_artifact",
+                                           tool_input=dict(artifact="T09-A0", reason="invalid")))
+                return super().complete(messages, kind, *args, **kwargs)
+
+        result, records, _ = self.run_fixture(2, BadFinal, PoolEvaluation, data_agent=True)
+        for key in ("eligible_models", "T00-A0", "T01-A0", "mse_x1000"):
+            self.assertIn(key, prompts[0])
+        selection = result["meta_selection"]
+        self.assertEqual(selection["review_status"], "retry_limit")
+        self.assertEqual(selection["api_usage"]["calls"], 2)
+        self.assertEqual(selection["decision"]["source"], "host_fallback")
+        self.assertEqual(selection["decision"]["artifact"], "T01-A0")
+        self.assertEqual(selection["decision"]["mse_x1000"], 99)
+        self.assertIsNone(result["memory"]["pending_round"])
+        self.assertEqual(result["fallback_count"], 1)
+
+        class DifferentCohort(PoolEvaluation):
+            def evaluate(self, directory, timeout):
+                result = super().evaluate(directory, timeout)
+                if directory.parents[1].name == "T01":
+                    result["validation_cohort"] = dict(samples=100, sha256="other")
+                return result
+
+        result, _, _ = self.run_fixture(2, BadFinal, DifferentCohort, data_agent=True)
+        self.assertEqual(result["meta_selection"]["decision"]["artifact"], "T00-A0")
+
+    def test_p0_failed_planning_routes_concrete_experiment(self):
+        from test_data_agent import RoutedModel, PoolEvaluation
+
+        class BadPlan(RoutedModel):
+            def complete(self, messages, kind, *args, **kwargs):
+                reply = json.loads(super().complete(messages, kind, *args, **kwargs))
+                if reply.get("tool_name") == "plan_next":
+                    reply["tool_input"]["action"] = "baseline"
+                return json.dumps(reply)
+
+        result, records, _ = self.run_fixture(2, BadPlan, PoolEvaluation, data_agent=True)
+        decision = records["T01"]["decision"]
+        self.assertEqual(decision["source"], "host_fallback")
+        self.assertEqual(decision["agents"], ["data"])
+        self.assertIn("Yb-Er", decision["strategy"])
+        self.assertEqual(decision["label_budget"], 0)
+
     def test_data_task_and_joint_rounds(self):
         from test_data_agent import RoutedModel, PoolEvaluation
         result, records, events = self.run_fixture(5, RoutedModel, PoolEvaluation, data_agent=True)
@@ -613,7 +695,7 @@ class WorkflowTests(unittest.TestCase):
                     if self.purchase_first == (len(history) == 1):
                         name, args = "select_samples", dict(method="random", count=2, reason="coverage")
                     else:
-                        name, args = "write_pipeline", dict(old="F.append(f)", new="F.append(f + [rout])")
+                        name, args = "replace_pipeline_code", dict(old="F.append(f)", new="F.append(f + [rout])")
                     return json.dumps({"tool_name": name, "tool_input": args})
                 reply = json.loads(super().complete(messages, kind, identity, remaining, **kwargs))
                 if reply.get("tool_name") == "plan_next":
@@ -641,8 +723,8 @@ class WorkflowTests(unittest.TestCase):
                     history.append(messages)
                     self.budget.calls += 1
                     new = "n_estimators = 600" if len(history) == 1 else "n_estimators=650"
-                    old = "n_estimators=600" if len(history) == 1 else "n_estimators = 600"
-                    return json.dumps({"tool_name": "write_model", "tool_input": dict(old=old, new=new)})
+                    old = "n_estimators=600"
+                    return json.dumps({"tool_name": "replace_model_code", "tool_input": dict(old=old, new=new)})
                 return super().complete(messages, kind, identity, remaining, **kwargs)
 
         result, records, events = self.run_fixture(2, FormatFirst, PoolEvaluation, data_agent=True)
@@ -672,9 +754,9 @@ class WorkflowTests(unittest.TestCase):
                 index = int(stage[1:])
                 if kind == "data":
                     old = "F.append(f)" if index == 1 else f"F.append(f + [{index-1}])"
-                    name, args = "write_pipeline", dict(old=old, new=f"F.append(f + [{index}])")
+                    name, args = "replace_pipeline_code", dict(old=old, new=f"F.append(f + [{index}])")
                 elif kind == "task":
-                    name, args = "write_model", dict(old="n_estimators=600", new="n_estimators=605")
+                    name, args = "replace_model_code", dict(old="n_estimators=600", new="n_estimators=605")
                 elif stage in ("M01", "M02"):
                     name, args = "plan_next", dict(strategy="Fix feature code", basis="failed fit")
                 else:
@@ -711,7 +793,7 @@ class WorkflowTests(unittest.TestCase):
                     self.budget.calls += 1
                     old = "100.0 + max(I, 0.0)" if not self.prompts.get(stage) else "ABSENT"
                     self.prompts[stage] = [messages]
-                    return json.dumps({"tool_name": "write_pipeline", "tool_input":
+                    return json.dumps({"tool_name": "replace_pipeline_code", "tool_input":
                                        dict(old=old, new="100.0 + max(I, 0)")})
                 if stage == "M01":
                     self.budget.calls += 1
@@ -727,7 +809,7 @@ class WorkflowTests(unittest.TestCase):
         record = records["T01"]
         self.assertTrue(record["data_execution"]["pipeline_changed"])
         self.assertEqual(record["data_execution"]["model_diff"]["status"], "changed")
-        self.assertEqual(record["failure_report"]["operation"], "write_pipeline")
+        self.assertEqual(record["failure_report"]["operation"], "replace_pipeline_code")
         self.assertIn("old must match", record["note"]["finding"])
         self.assertEqual(result["recovered_rounds"], 1)
 

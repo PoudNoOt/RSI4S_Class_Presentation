@@ -1,4 +1,4 @@
-"""Explicit Meta selection of host-fitted and independently validated programs."""
+"""Eligibility checks shared by Meta and host selection."""
 from pathlib import Path
 
 from rsi.common import digest
@@ -23,7 +23,11 @@ def selection_candidates(task, runs, primary):
             else:
                 model=Path(feedback['fitted_artifact']['path'])
                 expected=feedback['fitted_artifact']['files']
-                if {p.name:sha256(p) for p in model.iterdir()}!=expected:
+                try:
+                    actual = {p.name: sha256(p) for p in model.iterdir()}
+                except OSError:
+                    actual = None
+                if actual != expected:
                     reason='Validated fitted artifact changed'
                 elif expected['model.py']!=artifact['files'].get('model.py'):
                     reason='Fitted program differs from the submitted program'
@@ -35,7 +39,7 @@ def selection_candidates(task, runs, primary):
                 validation_coverage=feedback.get('validation_coverage'),
                 aggregate_improvement=feedback['aggregate_improvement'],
                 aggregate_scope=feedback.get('aggregate_scope','Development validation on a fixed unit scale, not relative to any published value; not a Test improvement')))
-    report=dict(policy='explicit_meta_selection',eligible=len(eligible),artifacts=len(artifacts),candidates=candidates,
+    report=dict(policy='verified_selection_with_host_fallback',eligible=len(eligible),artifacts=len(artifacts),candidates=candidates,
                 excluded=excluded,validation_cohorts=list(cohorts.values()),same_validation_membership=len(cohorts)==1,
                 automatic_scalar_ranking=False,
                 test_used_for_selection=False)
@@ -44,4 +48,6 @@ def selection_candidates(task, runs, primary):
 
 def select_submission(task, runs, primary, decision):
     from benchmarks.selection import select
-    return select(*selection_candidates(task, runs, primary), decision)
+    eligible, report = selection_candidates(task, runs, primary)
+    report['automatic_scalar_ranking'] = isinstance(decision, dict) and decision.get('source') == 'host_fallback'
+    return select(eligible, report, decision)

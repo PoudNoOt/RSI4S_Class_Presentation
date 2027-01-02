@@ -27,7 +27,9 @@ T00 starts with an editable copy of the demo regression program.
 Each Task implements the current strategy and hands off after saving the model.
 The host trains and validates the final submission once after finish or an accepted
 label request. Meta receives the results and the execution trace.
-Use read_model to inspect the source and write_model with one string per source line to save a self-contained
+Use read_model to inspect the source. With Data enabled, Task can replace_model_code (old and new)
+or rewrite_model (source_lines) for the predictor. Data uses replace_pipeline_code or rewrite_pipeline
+for the data section. In legacy mode write_model accepts the entire file. The host assembles a self-contained
 `model.py` defining `fit(task, records)` and
 `predict(model, records)`. The host fits it on ALL acquired
 training-role records in an isolated worker with the configured device, saves the returned pickleable

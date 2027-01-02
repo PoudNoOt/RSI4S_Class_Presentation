@@ -71,7 +71,7 @@ def _unchanged_note(note, start, execution, result):
                 model=start.get("model", "See the recorded model.py"),
                 features=start.get("features", "See the recorded model.py"))
     if baseline:
-        note["action"] = "other" if result["score"] is not None else "repair"
+        note["action"] = "baseline" if result["score"] is not None else "repair"
     elif changed_data and execution["strategy_executed"] and execution["required_action"] in ("labels", "validation"):
         note.update(action=execution["required_action"], adoption="yes")
     else:
@@ -272,6 +272,9 @@ class ExperimentMemory:
         if result["artifact"]:
             note["artifact"] = result["artifact"]
         start = self.pending["start"]
+        if note["action"] == "baseline" and self.pending["stage"] != "T00" and (
+                not self.baseline or result["artifact"] != self.baseline):
+            raise ValueError("baseline is only for T00 or the first verified baseline")
         parent = start.get("model_hash")
         decision = self.pending["decision"] or {}
         labels = (self.pending.get("data_execution") or {}).get("labels_added", decision.get("labels_added", 0))

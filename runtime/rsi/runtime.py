@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from rsi.data_agent import DATA_OPS, assemble, check_edits, route, versions
+from rsi.data_agent import DATA_EDITS, DATA_OPS, TASK_EDITS, assemble, check_edits, route, versions
 from benchmarks.naturebench_active.data_analysis import profile, select_batch
 from rsi.api import BudgetExceeded, APIOutputTruncated, APIRequestError, APIContextExceeded
 from rsi.agent_sources import source_revision
@@ -20,7 +20,7 @@ from rsi.host_io import HostIODeadline, run_io
 from rsi.history import OPS as META_HISTORY, publish as publish_history
 from rsi.evaluation import valid_score
 from rsi.local_qwen import LocalQwenMemoryError
-from rsi.recovery import StageFailures, apply_repair_limit, check_new_strategy, failure_report
+from rsi.recovery import StageFailures, apply_repair_limit, check_new_strategy, failure_report, fallback_plan
 from rsi.development import Development, bash, reusable_parent
 from rsi.sandbox import Sandbox, assert_plain_tree
 from rsi.schedule import (META_STAGE_CALLS, META_STAGE_SECONDS, TASK_STAGE_CALLS, TASK_STAGE_SECONDS,
@@ -200,6 +200,47 @@ class Session:
     def post_research(self):
         """Final selection and chain distillation run on their own clocks after research."""
         return self.selection_only or self.distillation
+
+    @staticmethod
+    def candidate_table(runs, eligible):
+        """Bind each displayed MAT_05 score to the exact validated artifact."""
+        return [dict(artifact=e['artifact'], mse_x1000=e['raw_scores']['sunset_1']['MSE_x1000'],
+                     cohort=e['validation_cohort']['sha256'], samples=e['validation_cohort']['samples'])
+                for run in runs for e in run.get('evaluations', []) if e.get('artifact') in eligible]
+
+    def save_selection(self, artifact, decision, deadline):
+        current = run_io('hashes', deadline, source=artifact['workspace'])
+        if current != artifact['files']:
+            raise ValueError('Selected artifact changed since validation')
+        write_json(self.evaluation.directory/'meta_selection.json', decision)
+        self.evaluation.meta_selection = decision
+        self.journal.add('meta_final_selection', **decision)
+
+    def host_selection(self, runs, identity, previous=None):
+        """After research, use the same eligibility and source checks as a Meta selection."""
+        if not self.research_closed:
+            raise ValueError('Research must be closed before selection')
+        eligible, _ = self.evaluation.selection_candidates(runs)
+        table = self.candidate_table(runs, eligible)
+        if not table:
+            raise ValueError('No verified candidate remains')
+        source = 'only_eligible' if len(table) == 1 else 'host_fallback'
+        # Different validation cohorts are not comparable. Prefer the first verified cohort.
+        comparable = [row for row in table if row['cohort'] == table[0]['cohort']]
+        chosen = min(comparable, key=lambda row: (row['mse_x1000'], row['artifact']))
+        reason = ('Only verified validation artifact' if len(table) == 1 else
+                  'Lowest verified MSE_x1000 on the first eligible validation cohort, ties by artifact ID')
+        decision = dict(**chosen, source=source, reason=reason, meta_version=identity,
+                        run_id='M-final', phase='final_selection', outside_research_budget=True,
+                        selected_at=time.time())
+        artifact, comparison = self.evaluation.select_submission(runs, decision)
+        if artifact is None:
+            raise ValueError(comparison['error'])
+        self.save_selection(artifact, decision, time.monotonic()+30)
+        if self.memory:
+            self.memory.save_fallback_note('M-final', source='host_evidence')
+        return dict(run_id='M-final', status='finished', error=None, trace=[], final_selection=decision,
+                    review_status=(previous or {}).get('status'), review_error=(previous or {}).get('error'))
 
     def finish_without_submission(self, reason, identity, run_id, phase):
         """Accept an explicit final-review finish only when no validated choice exists."""
@@ -429,7 +470,11 @@ class Session:
         def check_data_submission():
             required = repair.get('original_action', action)
             # A joint labels + predictor round needs only the purchase from Data.
-            check_edits(round_plan, before, versions(workspace), bool(selection))
+            plan = round_plan
+            if action == 'repair' and selection and (required == 'labels' or (
+                    required == 'combined' and 'pipeline' not in repair.get('required_sections', []))):
+                plan = {**round_plan, 'action': 'labels'}
+            check_edits(plan, before, versions(workspace), bool(selection))
             if required == 'features':
                 problem = model_edit_error('features', reference, inspect_model(), original_parent=original_parent)
                 if problem:
@@ -451,7 +496,7 @@ class Session:
                     if original_sections.get(section) == current_sections[section]:
                         raise ValueError(f'Repair must implement the original {section} edit')
             if split and not skip_task and before and versions(workspace)['predictor'] == before['predictor']:
-                raise ValueError('Task must implement a substantive predictor edit. Use write_model.')
+                raise ValueError('Change predictor logic with replace_model_code or rewrite_model.')
 
         def evaluate_submission():
             nonlocal baseline_source
@@ -494,10 +539,20 @@ class Session:
             parent = reusable_parent(self.store.records()) if self.config.get('reuse_artifacts') else None
             parent = context.get('failure_report', {}).get('rollback_artifact') or parent
             if parent:
-                self.store.artifact(parent, deadline=time.monotonic()+self.evaluation.remaining())
+                artifact = self.store.artifact(parent, deadline=time.monotonic()+self.evaluation.remaining())
             submitted['task'] = dict(version=context['current_task'], artifact_parent=parent,
                                      decision='retain', reason=reason, source='host_fallback')
-            return self.memory.recover(run_id, reason) if self.memory else None
+            if not split:
+                return self.memory.recover(run_id, reason) if self.memory else None
+            source = (Path(artifact['workspace']) / 'model.py').read_text(
+                encoding='utf-8') if parent else ''
+            attempted = {(r.get('round_plan') or {}).get('strategy') for r in self.store.records()
+                         if r.get('round_plan')}
+            recovery = fallback_plan(context, source, reason, attempted)
+            if self.memory:
+                self.memory.save_fallback_note(run_id)
+                recovery.update(memory_id=self.memory.latest, round_memory_id=self.memory.latest)
+            return recovery
 
         def publish_successors(summary, *, deadline=None, allow_empty_experience=False):
             # Validate remaining required and optional updates before publishing.
@@ -611,7 +666,10 @@ class Session:
                             data_info.update(profile=context['profile'], status='baseline')
             else:
                 if hasattr(self.evaluation, 'evidence') and not self.distillation:
-                    _, candidates = self.evaluation.selection_candidates(self.store.records())
+                    records = self.store.records()
+                    eligible, candidates = self.evaluation.selection_candidates(records)
+                    if self.selection_only:
+                        context = {**context, 'eligible_models': self.candidate_table(records, eligible)}
                     context = {**context, 'final_selection_candidates': candidates,
                                'current_final_selection': getattr(self.evaluation, 'meta_selection', None)}
                 if self.selection_only:
@@ -662,8 +720,8 @@ class Session:
                           'API usage still counts against the same cumulative ledger and limits. Test is '
                           'unavailable. Candidate scores with different cohort hashes may not be directly '
                           'comparable. list_history exposes the run index; list_history_files and '
-                          'read_history_file expose completed model/tool transcripts. Full histories and '
-                          'candidate score tables are available on demand, not appended to every prompt.\n'
+                          'read_history_file expose completed model/tool transcripts. The '
+                          'initial eligible_models table binds each score to its own artifact.\n'
                           + encoded({'current_final_selection': context.get('current_final_selection'),
                                      'eligible_artifacts': context.get('final_selection_candidates', {}).get('eligible', 0),
                                      'visible_research_runs': visible}))
@@ -719,7 +777,9 @@ class Session:
                 if kind == 'data':
                     allowed = DATA_OPS
                 if split:
-                    allowed = allowed - {'query_labels', 'request_labels', 'select_validation'}
+                    allowed = allowed - {'query_labels', 'request_labels', 'select_validation', 'write_model'}
+                    if kind == 'task':
+                        allowed = allowed | TASK_EDITS
                     if kind == 'meta':
                         allowed = (allowed - {'submit_candidate'}) | {'plan_next'}
                 if context.get('final_selection_only'):
@@ -871,7 +931,11 @@ class Session:
                         elif op in ('read_model', 'read_pipeline'):
                             response = read_text(safe_path(workspace, 'model.py'), request.get('offset', 0),
                                                  request.get('limit', 16000), deadline=time.monotonic()+self.remaining())
-                        elif op in ('write_model', 'write_pipeline'):
+                        elif op == 'write_model' or op in DATA_EDITS | TASK_EDITS:
+                            if split:
+                                expected = {'source_lines'} if op.startswith('rewrite_') else {'old', 'new'}
+                                if set(request) - {'op'} != expected:
+                                    raise ValueError(f'{op} requires only {sorted(expected)}')
                             if split and round_plan['action'] == 'labels':
                                 raise ValueError('Preserve code for labels-only experiments')
                             lines = (assemble(workspace, kind, request.get('source_lines'), request.get('old'),
@@ -959,6 +1023,9 @@ class Session:
                             decision = dict(artifact=request.get('artifact'), reason=request.get('reason'),
                                             meta_version=identity, run_id=run_id, phase=phase,
                                             outside_research_budget=True, selected_at=time.time())
+                            choices = [row['artifact'] for row in context['eligible_models']]
+                            if choices and decision['artifact'] not in choices:
+                                raise ValueError(f'Ineligible artifact. Choose one of {choices}')
                             artifact, comparison = self.evaluation.select_submission(self.store.records(), decision)
                             if artifact is None:
                                 if (op == 'finish_experiment' and request.get('artifact') is None
@@ -972,12 +1039,9 @@ class Session:
                                     status, summary = 'finished', request['reason']
                                     break
                                 raise ValueError(comparison['error'])
-                            current = run_io('hashes', time.monotonic()+self.remaining(), source=artifact['workspace'])
-                            if current != artifact['files']:
-                                raise ValueError('Selected artifact changed since validation')
-                            self.evaluation.meta_selection = decision
-                            write_json(self.evaluation.directory/'meta_selection.json', decision)
-                            self.journal.add('meta_final_selection', **decision)
+                            row = next(row for row in context['eligible_models'] if row['artifact'] == decision['artifact'])
+                            decision.update(row, source='meta')
+                            self.save_selection(artifact, decision, time.monotonic()+self.remaining())
                             response = dict(status='selected', **decision, comparison=comparison)
                             if op == 'finish_experiment':
                                 experiment_finished = True
@@ -998,7 +1062,7 @@ class Session:
                             summary = request.get('summary', '')
                             status = 'finished'
                             break
-                        if split and op in ('write_pipeline', 'write_model', 'select_samples') and not response.get('error'):
+                        if split and op in DATA_EDITS | TASK_EDITS | {'select_samples'} and not response.get('error'):
                             if kind == 'task':
                                 check_task_submission()
                                 auto_submit = True
@@ -1006,7 +1070,7 @@ class Session:
                                 response = {**response, 'next_required': 'select_samples'}
                             elif (op == 'select_samples' and repair.get('original_action', action) == 'combined'
                                   and 'task' not in round_plan['agents'] and versions(workspace) == before):
-                                response = {**response, 'next_required': 'write_pipeline'}
+                                response = {**response, 'next_required': 'replace_pipeline_code or rewrite_pipeline'}
                             else:
                                 check_data_submission()
                                 auto_submit = True
@@ -1025,7 +1089,8 @@ class Session:
                                 'Repair the required successor code/submission, then finish again; '
                                 'the same shared clock and API ledger continue.')
                 operation = (request.get('tool_name') or op) if op == 'tool_error' else op
-                stop_reason = failures.observe(operation, response)
+                failed_request = (state.get('last_action') or request) if op == 'tool_error' else request
+                stop_reason = failures.observe(operation, response, request=failed_request if split else None)
                 record = {'turn': turn, 'request': request, 'response': response,
                           'tool_call': self.tool_calls if op not in ('finish', 'tool_error') else None}
                 trace.append(record)
@@ -1170,7 +1235,7 @@ class Session:
                                  before=before, after=after, cost=stage_cost(record),
                                  pipeline_changed=bool(before and before['pipeline'] != after['pipeline']),
                                  model_diff=model_diff, tool_errors=errors[-5:],
-                                 successful_writes=sum(e['request']['op'] == 'write_pipeline' and
+                                 successful_writes=sum(e['request']['op'] in DATA_EDITS and
                                                        'sha256' in e['response'] for e in trace),
                                  operations=[e['request'].get('op') for e in trace])
                 if selection:

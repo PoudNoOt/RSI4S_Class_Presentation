@@ -8,7 +8,7 @@ def _text(description):
 ACTION = {"type": "string", "enum": ["pipeline", "features", "model", "labels", "validation", "repair", "combined", "other"]}
 NOTE = {
     "problem": _text("Research question addressed in the completed round"),
-    "action": ACTION,
+    "action": {"type": "string", "enum": ["baseline", *ACTION["enum"]]},
     "change": _text("Actual edits shown in model_diff and data changes shown in task_execution. State when the model is unchanged."),
     "model": _text("Scientific predictor and relevant settings. Use unknown if no model was saved."),
     "features": _text("Actual feature representation. Use unknown if no model was saved."),

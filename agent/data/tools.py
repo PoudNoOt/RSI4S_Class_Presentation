@@ -11,7 +11,7 @@ def describe(context):
     tools = [time_info(), read_result_info(), *source_tools("data")]
     tools.extend(t for t in evidence_tools("data") if t["name"] in ("annotation_status", "fetch_data"))
     if plan.get("action") == "labels":
-        tools = [t for t in tools if t["name"] != "write_pipeline"]
+        tools = [t for t in tools if t["name"] not in ("replace_pipeline_code", "rewrite_pipeline")]
     if plan.get("label_budget"):
         tools.append({"name": "select_samples",
                       "description": "Acquire one Q batch immediately. Use count for seeded random or balanced "

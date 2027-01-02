@@ -422,13 +422,26 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                         'meta_evolution_allowed': False, 'need_meta_successor': False}
                     if not memory or not memory.pending:
                         closing_context['task_feedback'] = task_feedback(runs[-1])
-                    selection_run = session.run('meta', meta, meta, 'M-final', closing_context,
-                                                config.get('meta_calls'), allow_meta=False)
+                    if len(eligible) > 1:
+                        selection_run = session.run('meta', meta, meta, 'M-final', closing_context,
+                                                    config.get('meta_calls'), allow_meta=False)
                 except (Exception, KeyboardInterrupt) as exc:
                     closing.event('meta_final_review_failed', error=f'{type(exc).__name__}: {exc}')
                     if isinstance(exc, KeyboardInterrupt):
                         termination_requested = True
                         status, error = 'failed', 'Interrupted during final Meta selection'
+                if (not termination_requested and not closing.interrupted and
+                        (not selection_run or selection_run['status'] != 'finished'
+                         or not getattr(evaluation, 'meta_selection', None))):
+                    if len(eligible) > 1:
+                        fallbacks['M-final'] = dict(source='host_fallback',
+                            reason=(selection_run or {}).get('error') or 'Meta did not complete selection')
+                    selection_run = closing.call('verified_host_selection',
+                        lambda: session.host_selection(runs, meta, selection_run), selection_run)
+                elif memory and memory.pending and not any(
+                        e['request'].get('op') == 'finish_experiment' and 'memory' in e['request']
+                        and not e['response'].get('error') for e in (selection_run or {}).get('trace', [])):
+                    memory.save_fallback_note('M-final', source='host_evidence')
                 selection_wall_seconds = time.monotonic() - selection_started
                 closing.event('meta_final_review_end', wall_seconds=selection_wall_seconds,
                             status=selection_run['status'] if selection_run else 'failed',
@@ -452,6 +465,8 @@ def run_task(config, task_id, directory, client_factory=None, verify=True):
                                      ('no_submission' if no_submission else 'not_completed'),
                            'error': selection_run['error'] if selection_run else no_submission,
                            'decision': getattr(evaluation, 'meta_selection', None),
+                           'review_status': (selection_run or {}).get('review_status'),
+                           'review_error': (selection_run or {}).get('review_error'),
                            'api_usage': {k: selection_budget_after[k] - selection_budget_before[k]
                                          for k in ('calls', 'charged_tokens', 'reported_prompt_tokens',
                                                    'reported_completion_tokens', 'unknown_usage_calls')}},
